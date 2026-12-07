@@ -166,14 +166,27 @@ export const Kbd: React.FC<React.HTMLAttributes<HTMLElement> & { size?: string; 
   ...props
 }) => <kbd {...props}>{children}</kbd>
 
-export const Tip: React.FC<{ label: React.ReactNode; side?: string; children: React.ReactNode }> = ({
-  label,
-  children
-}) => (
-  <span data-mock-tip={typeof label === 'string' ? label : ''} style={{ display: 'contents' }}>
-    {children}
+export const KbdGroup: React.FC<
+  Omit<React.HTMLAttributes<HTMLSpanElement>, 'children'> & { keys: string[]; size?: string; variant?: string }
+> = ({ keys, size: _s, variant: _v, ...props }) => (
+  <span aria-label={keys.join(' ')} data-mock-kbd-group="" {...props}>
+    {keys.map((key, index) => (
+      <kbd key={`${key}-${index}`}>{key}</kbd>
+    ))}
   </span>
 )
+
+export const Tip: React.FC<{ label?: React.ReactNode; side?: string; children: React.ReactNode }> = ({
+  label,
+  children
+}) =>
+  label ? (
+    <span data-mock-tip={typeof label === 'string' ? label : ''} style={{ display: 'contents' }}>
+      {children}
+    </span>
+  ) : (
+    <>{children}</>
+  )
 
 export const Codicon: React.FC<React.HTMLAttributes<HTMLSpanElement> & { name: string }> = ({ name, ...props }) => (
   <span data-codicon={name} {...props} />

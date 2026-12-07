@@ -1,10 +1,11 @@
 import { host } from '@hermes/plugin-sdk'
 
-import { composeDraftWithQuote, hasComposerChipToken, removeQuoteFromDraft } from './format'
+import { composeDraftParts, removeQuoteFromDraft } from './format'
 
 export interface InsertQuoteResult {
   readonly ok: boolean
-  readonly method: 'insertText' | 'setDraft' | 'none'
+  /** The quote exactly as the host now holds it (post-paint readback); null on failure. */
+  readonly trackedBlock: string | null
 }
 
 export type RemoveQuoteOutcome = 'removed' | 'not_found' | 'failed'
@@ -43,81 +44,70 @@ export function enqueueComposerOp<T>(queueKey: string, task: () => Promise<T>): 
 }
 
 /**
- * Insert a formatted quote block into the target session's composer using the
- * official `host.composer` SDK surface.
+ * Append a formatted quote to ONE session's composer through the id-addressed
+ * `host.composer.getDraft`/`setDraft` pair.
  *
- * Strategy:
- *  1. Prefer atomic `insertText(targetAddress, block, { mode: 'block' })`:
- *     avoids `getDraft -> setDraft` races and does not re-hydrate `@`/`/` tokens
- *     into composer chips.
- *     When the draft after ACK ends cleanly with `block` and contains no `@`/`/`
- *     chip tokens, appends `\n\n` so the caret lands on a fresh line below.
- *  2. Fall back to `getDraft` + `composeDraftWithQuote` + `setDraft` + `focus`
- *     only if `insertText` is unavailable or returned false.
+ * Why not `insertText`: Desktop maps a session id to a routing target
+ * (`'main'` / `tile:<id>`) synchronously but delivers the insert one task
+ * later, and the surface claims it by target — so a primary composer that
+ * switched sessions in between would receive it. Draft read/write requests
+ * are dispatched synchronously and claimed only by a surface that owns the
+ * session id at that instant, and both paths repaint through the same
+ * `paintDraft`, so nothing is lost by using them.
+ *
+ * The host hydrates `@kind:value` / `/command` tokens while painting, so the
+ * block is re-read afterwards and tracked in its canonical form; removal and
+ * reconciliation then match what the composer really holds.
  */
 export async function insertQuoteIntoComposer(
-  composerAddress: string | null,
+  composerAddress: string,
   formattedBlock: string
 ): Promise<InsertQuoteResult> {
   const composer = host.composer
-  const trimmedBlock = formattedBlock.trim()
-  if (!composer || !trimmedBlock) {
-    return { ok: false, method: 'none' }
+  const block = formattedBlock.trim()
+  if (!composer || !block || typeof composer.getDraft !== 'function' || typeof composer.setDraft !== 'function') {
+    return { ok: false, trackedBlock: null }
   }
 
-  const targetAddress = composerAddress ?? null
+  try {
+    const current = await composer.getDraft(composerAddress)
+    if (current === null) {
+      return { ok: false, trackedBlock: null }
+    }
 
-  if (typeof composer.insertText === 'function') {
+    const { prefix, draft } = composeDraftParts(current, block)
+    const wrote = await composer.setDraft(composerAddress, draft)
+    if (!wrote) {
+      return { ok: false, trackedBlock: null }
+    }
+
+    let trackedBlock = block
     try {
-      const inserted = await composer.insertText(targetAddress, trimmedBlock, { mode: 'block' })
-      if (inserted) {
-        // Place caret on a clean blank line beneath the quote when safe to do so
-        // (exact suffix match and no `@`/`/` tokens that `setDraft` would hydrate into chips).
-        if (typeof composer.getDraft === 'function' && typeof composer.setDraft === 'function') {
-          try {
-            const live = await composer.getDraft(targetAddress)
-            if (live !== null && live.endsWith(trimmedBlock) && !hasComposerChipToken(live)) {
-              await composer.setDraft(targetAddress, `${live}\n\n`)
-            }
-          } catch {
-            // Quote is already safely inserted via `insertText`.
-          }
-        }
-        composer.focus?.(targetAddress)
-        return { ok: true, method: 'insertText' }
+      const readback = await composer.getDraft(composerAddress)
+      if (readback !== null && readback !== draft && readback.startsWith(prefix)) {
+        const canonical = readback.slice(prefix.length).trim()
+        if (canonical) trackedBlock = canonical
       }
     } catch {
-      // Fall through to `setDraft` fallback below.
+      // The write was acknowledged; keep tracking the pre-paint text.
     }
-  }
 
-  if (typeof composer.getDraft === 'function' && typeof composer.setDraft === 'function') {
-    try {
-      const current = await composer.getDraft(targetAddress)
-      if (current !== null) {
-        const nextDraft = composeDraftWithQuote(current, trimmedBlock)
-        const wrote = await composer.setDraft(targetAddress, nextDraft)
-        if (wrote) {
-          composer.focus?.(targetAddress)
-          return { ok: true, method: 'setDraft' }
-        }
-      }
-    } catch {
-      return { ok: false, method: 'none' }
-    }
+    composer.focus?.(composerAddress)
+    return { ok: true, trackedBlock }
+  } catch {
+    return { ok: false, trackedBlock: null }
   }
-
-  return { ok: false, method: 'none' }
 }
 
 /**
- * Remove a specific exact, line-bounded occurrence of `formattedBlock` from
- * the target session's live draft. Never mutates edited user lines.
+ * Remove one paragraph-bounded occurrence of `formattedBlock` (counted from the
+ * end, see `removeQuoteFromDraft`) from the target session's live draft.
+ * Never mutates edited user lines.
  */
 export async function removeQuoteFromComposer(
   composerAddress: string | null,
   formattedBlock: string,
-  occurrenceIndex?: number
+  fromEnd = 0
 ): Promise<RemoveQuoteOutcome> {
   const composer = host.composer
   if (!composer || typeof composer.getDraft !== 'function' || typeof composer.setDraft !== 'function') {
@@ -129,7 +119,7 @@ export async function removeQuoteFromComposer(
     const current = await composer.getDraft(targetAddress)
     if (current === null) return 'failed'
 
-    const { nextDraft, removed } = removeQuoteFromDraft(current, formattedBlock, occurrenceIndex)
+    const { nextDraft, removed } = removeQuoteFromDraft(current, formattedBlock, fromEnd)
     if (!removed) return 'not_found'
 
     const ok = await composer.setDraft(targetAddress, nextDraft)
@@ -144,7 +134,7 @@ export async function removeQuoteFromComposer(
 
 /**
  * Remove all given quote blocks from the target session's live draft in reverse
- * insertion order, touching only exact, line-bounded intact occurrences.
+ * insertion order, touching only exact, paragraph-bounded intact occurrences.
  */
 export async function clearQuotesFromComposer(
   composerAddress: string | null,

@@ -20,14 +20,22 @@ Built strictly inside the official Hermes Desktop Plugin SDK surface (`@hermes/p
 | --- | --- |
 | Per-session composer strip | `COMPOSER_AREAS.top` + `useComposerSession()` |
 | Floating popover portal & theme | `Popover`, `PopoverTrigger`, `PopoverContent`, `Button`, `Kbd`, `icons` |
-| Composer draft insertion / removal | `host.composer.getDraft` / `setDraft` / `insertText` / `focus` |
+| Composer draft insertion / removal | `host.composer.getDraft` / `setDraft` / `focus` (session-id addressed; `insertText` is deliberately not used — see below) |
 | Keyboard shortcut | `KEYBINDS_AREA` (`quickquote.quoteSelection`, default `Alt+Q`) |
 | Command palette | `PALETTE_AREA` (`⌘K` entries linked to live keybind) |
 | Settings page | `ctx.registerSettingsPage` (`ListRow`, `ToggleRow`, `SegmentedControl`) |
-| Persistence & lifecycle | `ctx.storage`, `ctx.addEventListener`, `ctx.setTimeout`, `ctx.onEvent`, `ctx.onDispose` |
+| Persistence & lifecycle | `ctx.storage`, `ctx.addEventListener`, `ctx.setTimeout`, `ctx.setInterval`, `ctx.onEvent`, `ctx.onDispose` |
 | Clipboard & haptics | `writeClipboardText`, `haptic` |
 | Localization | `ctx.i18n.register` + `usePluginI18n` (`en`, `pl`) |
 
+
+### Routing & safety guarantees
+
+- **A quote only lands in the chat it was selected from.** Each selection is bound to the composer that owns its thread at capture time; if that composer switches to another chat before the quote is written (palette open, queued operation), the quote is dropped rather than inserted elsewhere.
+- **Session-id addressed writes.** Desktop's `insertText` resolves a session to a routing target synchronously but delivers one task later, so a primary composer that switched chats in between would claim it. `getDraft`/`setDraft` requests are claimed only by a surface that owns the session id at that instant.
+- **Canonical tracking.** Desktop hydrates `@kind:value` and `/command` tokens while painting; the plugin re-reads the draft after writing and tracks the block exactly as the composer holds it.
+- **Non-destructive removal.** Remove/Clear only touch paragraph-bounded copies counted from the end of the draft (quotes are always appended), so identical text you typed yourself or a longer quote that starts with the same line is never cut.
+- **Same chat open twice** (main pane + tile): Desktop cannot tell the two drafts apart by session id, so quoting and the strip's Remove/Clear controls are disabled until one closes.
 ## Development
 
 ```bash

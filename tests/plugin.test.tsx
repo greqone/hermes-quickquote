@@ -453,6 +453,123 @@ describe('hermes-quickquote plugin end-to-end', () => {
     expect($quotesBySession.get()['sess-X']).toBeUndefined()
   })
 
+  it('never quotes a remembered selection from chat A into chat B after the composer switches', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const paletteQuote = h.contributions.find(
+      (c) => c.area === PALETTE_AREA && (c.data as PaletteContribution).id === 'quickquote.quoteSelection'
+    )!.data as PaletteContribution
+
+    const view = render(<MainSurface h={h} replyId="chat-a" sessionId="sess-A" text="Chat A says something specific." />)
+    await selectAndSettle(document.getElementById('chat-a')!.firstChild!, 0, 6)
+    expect($activeSelection.get()?.ownerKey).toBe('sess-A')
+
+    // Palette opens (DOM selection collapses), then the primary composer switches to chat B.
+    act(() => {
+      window.getSelection()!.removeAllRanges()
+      document.dispatchEvent(new Event('selectionchange'))
+    })
+    await flushAsync(60)
+    view.rerender(<MainSurface h={h} replyId="chat-b" sessionId="sess-B" text="Chat B is a different thread." />)
+
+    await act(async () => {
+      paletteQuote.run()
+      for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    })
+
+    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
+    expect(__mockComposer.drafts.get('sess-B')).toBeUndefined()
+    expect($quotesBySession.get()['sess-B']).toBeUndefined()
+  })
+
+  it('drops a queued quote when its composer changed sessions before the write ran', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const view = render(<MainSurface h={h} replyId="race" sessionId="sess-A" text="Race condition target text." />)
+
+    await selectAndSettle(document.getElementById('race')!.firstChild!, 0, 4)
+    const selection = $activeSelection.get()!
+
+    // Hold the per-session queue so the quote waits behind an earlier operation.
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { enqueueComposerOp } = await import('../src/composer-bridge')
+    void enqueueComposerOp('sess-A', () => gate)
+    const { quoteSelection } = await import('../src/actions')
+    const pending = quoteSelection(selection)
+
+    view.rerender(<MainSurface h={h} replyId="race-b" sessionId="sess-B" text="Other chat." />)
+    await act(async () => {
+      release()
+      await pending
+    })
+
+    expect(await pending).toBe(false)
+    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
+  })
+
+  it('locks strip remove / clear while the same chat is open in two composers', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const top = h.composerTop()
+    const Tile = () => (
+      <div data-chat-surface="" data-composer-target="tile:sess-main" data-testid="dup-tile">
+        <MockComposerSessionProvider value={{ sessionId: 'sess-main', storedSessionId: 'sess-main' }}>
+          {top.render!()}
+        </MockComposerSessionProvider>
+      </div>
+    )
+
+    const view = render(<MainSurface h={h} replyId="lock" text="Lock the strip safely." />)
+    await selectAndSettle(document.getElementById('lock')!.firstChild!, 0, 4)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+
+    view.rerender(
+      <>
+        <MainSurface h={h} replyId="lock" text="Lock the strip safely." />
+        <Tile />
+      </>
+    )
+    const removeButtons = screen.getAllByRole('button', { name: 'Remove quote: Lock' })
+    expect(removeButtons).toHaveLength(2)
+    removeButtons.forEach((b) => expect((b as HTMLButtonElement).disabled).toBe(true))
+
+    __mockComposer.setDraft.mockClear()
+    const { removeTrackedQuote, syncSessionQuotesWithDraft } = await import('../src/actions')
+    const entry = $quotesBySession.get()['sess-main']![0]!
+    expect(await removeTrackedQuote('sess-main', entry)).toBe(false)
+    __mockComposer.drafts.set('sess-main', '')
+    await syncSessionQuotesWithDraft('sess-main')
+    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+
+    // The duplicate closes → controls come back.
+    view.rerender(<MainSurface h={h} replyId="lock" text="Lock the strip safely." />)
+    expect((screen.getByRole('button', { name: 'Remove quote: Lock' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('notices a queued send that clears the composer later, without any plugin event', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="queued" text="Queue this excerpt please." />)
+
+    await selectAndSettle(document.getElementById('queued')!.firstChild!, 0, 10)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+
+    // Submit middleware ran, the server admitted the queued draft 350 ms later and Desktop cleared it.
+    const mw = h.contributions.find((c) => c.area === COMPOSER_AREAS.middleware)!.data as ComposerMiddleware
+    await mw.handler({ text: __mockComposer.drafts.get('sess-main')!, attachments: [] })
+    await flushAsync(350)
+    __mockComposer.drafts.set('sess-main', '')
+    await flushAsync(1100)
+
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+  })
+
   it('never elects a hidden keep-alive composer as popover host', () => {
     const h = createHarness()
     disposePlugin = h.dispose

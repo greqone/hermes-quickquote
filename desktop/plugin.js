@@ -110,22 +110,29 @@ ${prefixBlockquote(payload)}`;
     }
   }
 }
-function hasComposerChipToken(text) {
-  return /(?:^|\s)@[\w./:-]+/.test(text) || /(?:^|\n)\/[a-zA-Z][\w-]*/.test(text);
-}
-function composeDraftWithQuote(existingDraft, quoteBlock) {
+function composeDraftParts(existingDraft, quoteBlock) {
   const block = quoteBlock.trim();
-  if (!block) return existingDraft;
+  if (!block) return { prefix: existingDraft, draft: existingDraft };
   if (existingDraft.trim().length === 0) {
-    return `${block}
+    return { prefix: "", draft: `${block}
 
-`;
+` };
   }
   const trimmedEnd = existingDraft.replace(/[ \t]+$/g, "");
   const sep = trimmedEnd.endsWith("\n\n") ? "" : trimmedEnd.endsWith("\n") ? "\n" : "\n\n";
-  return `${trimmedEnd}${sep}${block}
+  const prefix = `${trimmedEnd}${sep}`;
+  return { prefix, draft: `${prefix}${block}
 
-`;
+` };
+}
+function isParagraphBounded(draft, start, end) {
+  if (start > 0 && draft[start - 1] !== "\n") return false;
+  if (end < draft.length && draft[end] !== "\n") return false;
+  const head = draft.slice(0, start);
+  const tail = draft.slice(end);
+  const headOk = head.trim() === "" || /\n[ \t]*\n$/.test(head);
+  const tailOk = tail.trim() === "" || /^\n[ \t]*\n/.test(tail);
+  return headOk && tailOk;
 }
 function findExactBlockOccurrences(draft, quoteBlock) {
   const block = quoteBlock.trim();
@@ -136,9 +143,7 @@ function findExactBlockOccurrences(draft, quoteBlock) {
     const idx = draft.indexOf(block, from);
     if (idx === -1) break;
     const end = idx + block.length;
-    const beforeOk = idx === 0 || draft[idx - 1] === "\n";
-    const afterOk = end === draft.length || draft[end] === "\n";
-    if (beforeOk && afterOk) {
+    if (isParagraphBounded(draft, idx, end)) {
       hits.push(idx);
       from = end;
     } else {
@@ -147,31 +152,29 @@ function findExactBlockOccurrences(draft, quoteBlock) {
   }
   return hits;
 }
-function removeQuoteFromDraft(draft, quoteBlock, occurrenceIndex) {
+function removeQuoteFromDraft(draft, quoteBlock, fromEnd = 0) {
   const block = quoteBlock.trim();
-  if (!block || !draft) {
+  if (!block || !draft || fromEnd < 0) {
     return { nextDraft: draft, removed: false };
   }
   const hits = findExactBlockOccurrences(draft, block);
-  if (hits.length === 0) {
-    return { nextDraft: draft, removed: false };
-  }
-  const targetIdx = typeof occurrenceIndex === "number" ? occurrenceIndex >= 0 && occurrenceIndex < hits.length ? hits[occurrenceIndex] : void 0 : hits[hits.length - 1];
+  const targetIdx = hits[hits.length - 1 - fromEnd];
   if (targetIdx === void 0) {
     return { nextDraft: draft, removed: false };
   }
   const before = draft.slice(0, targetIdx);
   const after = draft.slice(targetIdx + block.length);
-  const beforeClean = before.replace(/\n{1,2}$/, "");
-  const afterClean = after.replace(/^\n{1,2}/, "");
+  const beforeClean = before.trim() === "" ? "" : before.replace(/\n\s*$/, "");
+  const afterClean = after.trim() === "" ? "" : after.replace(/^\s*\n/, "");
   let combined;
   if (!beforeClean && !afterClean) {
     combined = "";
   } else if (!beforeClean) {
     combined = afterClean;
   } else if (!afterClean) {
-    const looksLikeQuote = beforeClean.trimStart().startsWith(">") || beforeClean.trimEnd().endsWith("</quote>");
-    combined = looksLikeQuote ? `${beforeClean}
+    const lastLine = beforeClean.slice(beforeClean.lastIndexOf("\n") + 1);
+    const endsOnQuote = lastLine.trimStart().startsWith(">") || lastLine.trimEnd().endsWith("</quote>");
+    combined = endsOnQuote ? `${beforeClean}
 
 ` : beforeClean;
   } else {
@@ -218,50 +221,36 @@ function enqueueComposerOp(queueKey, task) {
 }
 async function insertQuoteIntoComposer(composerAddress, formattedBlock) {
   const composer = host.composer;
-  const trimmedBlock = formattedBlock.trim();
-  if (!composer || !trimmedBlock) {
-    return { ok: false, method: "none" };
+  const block = formattedBlock.trim();
+  if (!composer || !block || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
+    return { ok: false, trackedBlock: null };
   }
-  const targetAddress = composerAddress ?? null;
-  if (typeof composer.insertText === "function") {
+  try {
+    const current = await composer.getDraft(composerAddress);
+    if (current === null) {
+      return { ok: false, trackedBlock: null };
+    }
+    const { prefix, draft } = composeDraftParts(current, block);
+    const wrote = await composer.setDraft(composerAddress, draft);
+    if (!wrote) {
+      return { ok: false, trackedBlock: null };
+    }
+    let trackedBlock = block;
     try {
-      const inserted = await composer.insertText(targetAddress, trimmedBlock, { mode: "block" });
-      if (inserted) {
-        if (typeof composer.getDraft === "function" && typeof composer.setDraft === "function") {
-          try {
-            const live = await composer.getDraft(targetAddress);
-            if (live !== null && live.endsWith(trimmedBlock) && !hasComposerChipToken(live)) {
-              await composer.setDraft(targetAddress, `${live}
-
-`);
-            }
-          } catch {
-          }
-        }
-        composer.focus?.(targetAddress);
-        return { ok: true, method: "insertText" };
+      const readback = await composer.getDraft(composerAddress);
+      if (readback !== null && readback !== draft && readback.startsWith(prefix)) {
+        const canonical = readback.slice(prefix.length).trim();
+        if (canonical) trackedBlock = canonical;
       }
     } catch {
     }
+    composer.focus?.(composerAddress);
+    return { ok: true, trackedBlock };
+  } catch {
+    return { ok: false, trackedBlock: null };
   }
-  if (typeof composer.getDraft === "function" && typeof composer.setDraft === "function") {
-    try {
-      const current = await composer.getDraft(targetAddress);
-      if (current !== null) {
-        const nextDraft = composeDraftWithQuote(current, trimmedBlock);
-        const wrote = await composer.setDraft(targetAddress, nextDraft);
-        if (wrote) {
-          composer.focus?.(targetAddress);
-          return { ok: true, method: "setDraft" };
-        }
-      }
-    } catch {
-      return { ok: false, method: "none" };
-    }
-  }
-  return { ok: false, method: "none" };
 }
-async function removeQuoteFromComposer(composerAddress, formattedBlock, occurrenceIndex) {
+async function removeQuoteFromComposer(composerAddress, formattedBlock, fromEnd = 0) {
   const composer = host.composer;
   if (!composer || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
     return "failed";
@@ -270,7 +259,7 @@ async function removeQuoteFromComposer(composerAddress, formattedBlock, occurren
   try {
     const current = await composer.getDraft(targetAddress);
     if (current === null) return "failed";
-    const { nextDraft, removed } = removeQuoteFromDraft(current, formattedBlock, occurrenceIndex);
+    const { nextDraft, removed } = removeQuoteFromDraft(current, formattedBlock, fromEnd);
     if (!removed) return "not_found";
     const ok = await composer.setDraft(targetAddress, nextDraft);
     if (!ok) return "failed";
@@ -556,10 +545,18 @@ var entryCounter = 0;
 var pluginGeneration = 0;
 var lastCapturedSnapshot = null;
 var mountedSurfaces = /* @__PURE__ */ new Map();
+function surfaceTarget(surface) {
+  try {
+    return surface.getComposerTarget();
+  } catch {
+    return null;
+  }
+}
 var $settings = atom({ ...DEFAULT_SETTINGS });
 var $activeSelection = atom(null);
 var $quotesBySession = atom({});
 var $popoverHostToken = atom(null);
+var $surfaceRevision = atom(0);
 function getPluginGeneration() {
   return pluginGeneration;
 }
@@ -592,7 +589,7 @@ function reelectPopoverHost() {
     }
     return;
   }
-  const matchingVisible = activeSel?.composerTarget ? surfaces.find((s) => s.composerTarget === activeSel.composerTarget && surfaceVisible(s)) : void 0;
+  const matchingVisible = activeSel?.composerTarget ? surfaces.find((s) => surfaceTarget(s) === activeSel.composerTarget && surfaceVisible(s)) : void 0;
   const current = $popoverHostToken.get();
   const currentSurface = current ? mountedSurfaces.get(current) : void 0;
   if (matchingVisible) {
@@ -611,15 +608,31 @@ function reelectPopoverHost() {
   }
 }
 function registerComposerSurface(surface) {
+  const previous = mountedSurfaces.get(surface.token);
+  if (previous && surfaceSessionId(previous) !== surfaceSessionId(surface)) {
+    clearRememberedSelection();
+  }
   mountedSurfaces.set(surface.token, surface);
+  $surfaceRevision.set($surfaceRevision.get() + 1);
   reelectPopoverHost();
 }
 function unregisterComposerSurface(token) {
   mountedSurfaces.delete(token);
+  $surfaceRevision.set($surfaceRevision.get() + 1);
   reelectPopoverHost();
+}
+function surfaceSessionId(surface) {
+  return surface.storedSessionId ?? surface.sessionId;
 }
 function ensurePopoverHostForSelection() {
   reelectPopoverHost();
+}
+function hasAnyTrackedQuotes() {
+  const map = $quotesBySession.get();
+  for (const key in map) {
+    if ((map[key]?.length ?? 0) > 0) return true;
+  }
+  return false;
 }
 function sanitizeSettings(raw) {
   if (!raw || typeof raw !== "object") {
@@ -676,64 +689,39 @@ function hasDuplicateMountedSession(id) {
   }
   return false;
 }
+function isStripKeyAmbiguous(stripKey) {
+  return stripKey !== FRESH_SESSION_KEY && hasDuplicateMountedSession(stripKey);
+}
 function resolveDestinationForSelection(selection) {
-  const target = selection.composerTarget;
   if (selection.sessionTarget) {
-    const id = selection.sessionTarget;
+    const id2 = selection.sessionTarget;
     return {
-      stripKey: normalizeSessionKey(id),
-      composerAddress: id,
-      ambiguous: hasDuplicateMountedSession(id)
+      stripKey: normalizeSessionKey(id2),
+      composerAddress: id2,
+      ambiguous: hasDuplicateMountedSession(id2)
     };
   }
-  if (target) {
-    const candidates = Array.from(mountedSurfaces.values()).filter((s) => s.composerTarget === target);
-    const surface = candidates.find(surfaceVisible) ?? candidates[0];
-    if (surface) {
-      const id = surface.storedSessionId ?? surface.sessionId;
-      if (!id) {
-        return {
-          stripKey: FRESH_SESSION_KEY,
-          composerAddress: "new",
-          ambiguous: false
-        };
-      }
-      return {
-        stripKey: normalizeSessionKey(id),
-        composerAddress: id,
-        ambiguous: hasDuplicateMountedSession(id)
-      };
-    }
-  }
-  const focusedStored = host2.state?.focusedStoredSessionId?.get?.() ?? null;
-  if (focusedStored) {
-    return {
-      stripKey: normalizeSessionKey(focusedStored),
-      composerAddress: focusedStored,
-      ambiguous: hasDuplicateMountedSession(focusedStored)
-    };
-  }
-  const focusedRuntime = host2.state?.focusedSessionId?.get?.() ?? null;
-  if (focusedRuntime) {
-    return {
-      stripKey: normalizeSessionKey(focusedRuntime),
-      composerAddress: focusedRuntime,
-      ambiguous: hasDuplicateMountedSession(focusedRuntime)
-    };
-  }
-  const activeRuntime = host2.state?.activeSessionId?.get?.() ?? null;
-  if (activeRuntime) {
-    return {
-      stripKey: normalizeSessionKey(activeRuntime),
-      composerAddress: activeRuntime,
-      ambiguous: hasDuplicateMountedSession(activeRuntime)
-    };
+  const target = selection.composerTarget;
+  if (!target) return null;
+  const candidates = Array.from(mountedSurfaces.values()).filter((s) => surfaceTarget(s) === target);
+  const visible = candidates.filter(surfaceVisible);
+  const surface = visible.length === 1 ? visible[0] : candidates.length === 1 ? candidates[0] : void 0;
+  if (!surface) return null;
+  const id = surfaceSessionId(surface);
+  if (!id) {
+    return { stripKey: FRESH_SESSION_KEY, composerAddress: "new", ambiguous: false };
   }
   return {
-    stripKey: FRESH_SESSION_KEY,
-    composerAddress: "new",
-    ambiguous: false
+    stripKey: normalizeSessionKey(id),
+    composerAddress: id,
+    ambiguous: hasDuplicateMountedSession(id)
   };
+}
+function bindSelectionOwner(selection) {
+  if (!selection) return null;
+  const dest = resolveDestinationForSelection(selection);
+  if (!dest) return null;
+  return { ...selection, ownerKey: dest.stripKey, selectionKey: `${selection.selectionKey}|${dest.stripKey}` };
 }
 function resolveFocusedDestination() {
   const focusedStored = host2.state?.focusedStoredSessionId?.get?.() ?? null;
@@ -864,10 +852,16 @@ function resolveActionSelection(explicit) {
   const active = $activeSelection.get();
   if (active) return active;
   if (typeof window !== "undefined") {
-    const live = captureValidSelection(window.getSelection(), $settings.get().sources);
+    const live = bindSelectionOwner(captureValidSelection(window.getSelection(), $settings.get().sources));
     if (live) return live;
   }
   return getRecentCapturedSelection();
+}
+function quotableDestination(selection) {
+  if (!selection.ownerKey) return null;
+  const dest = resolveDestinationForSelection(selection);
+  if (!dest || dest.ambiguous || dest.stripKey !== selection.ownerKey) return null;
+  return dest;
 }
 async function quoteSelection(explicit) {
   const gen = getPluginGeneration();
@@ -886,21 +880,25 @@ async function quoteSelection(explicit) {
   if (!formattedBlock) {
     return false;
   }
-  const dest = resolveDestinationForSelection(selection);
-  if (dest.ambiguous) {
+  if (!quotableDestination(selection)) {
     return false;
   }
-  return enqueueComposerOp(dest.stripKey, async () => {
+  const ownerKey = selection.ownerKey;
+  return enqueueComposerOp(ownerKey, async () => {
     if (gen !== getPluginGeneration()) {
       return false;
     }
+    const dest = quotableDestination(selection);
+    if (!dest) {
+      return false;
+    }
     const result = await insertQuoteIntoComposer(dest.composerAddress, formattedBlock);
-    if (!result.ok || gen !== getPluginGeneration()) {
+    if (!result.ok || !result.trackedBlock || gen !== getPluginGeneration()) {
       return false;
     }
     recordQuoteForSession(dest.stripKey, {
       rawText: selection.text,
-      formattedBlock,
+      formattedBlock: result.trackedBlock,
       isCode: selection.isCode,
       codeLanguage: selection.codeLanguage
     });
@@ -961,17 +959,17 @@ async function removeTrackedQuote(stripKeyOrSessionId, entry, composerAddress) {
   const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
   const address = composerAddress ?? composerAddressFromStripKey(key);
   return enqueueComposerOp(key, async () => {
-    if (gen !== getPluginGeneration()) return false;
+    if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false;
     const list = $quotesBySession.get()[key] ?? [];
     const entryIndex = list.findIndex((item) => item.id === entry.id);
     if (entryIndex === -1) return false;
-    let occurrenceIndex = 0;
-    for (let i = 0; i < entryIndex; i += 1) {
+    let fromEnd = 0;
+    for (let i = entryIndex + 1; i < list.length; i += 1) {
       if (list[i]?.formattedBlock === entry.formattedBlock) {
-        occurrenceIndex += 1;
+        fromEnd += 1;
       }
     }
-    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, occurrenceIndex);
+    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, fromEnd);
     if (gen !== getPluginGeneration()) return false;
     if (outcome === "failed") {
       return false;
@@ -991,7 +989,7 @@ async function clearTrackedQuotes(stripKeyOrSessionId, composerAddress) {
   const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
   const address = composerAddress ?? composerAddressFromStripKey(key);
   return enqueueComposerOp(key, async () => {
-    if (gen !== getPluginGeneration()) return false;
+    if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false;
     const existing = $quotesBySession.get()[key] ?? [];
     if (existing.length === 0) return false;
     const outcome = await clearQuotesFromComposer(
@@ -1025,7 +1023,7 @@ async function syncSessionQuotesWithDraft(stripKeyOrSessionId, composerAddress) 
   }
   const address = composerAddress ?? composerAddressFromStripKey(key);
   await enqueueComposerOp(key, async () => {
-    if (gen !== getPluginGeneration()) return;
+    if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return;
     const current = $quotesBySession.get()[key];
     if (!current || current.length === 0) return;
     try {
@@ -1062,10 +1060,8 @@ function formatPolishCount(n, one, few, many) {
 var EN_MESSAGES = {
   "action.quote": "Quote",
   "action.quoteSelection": "Quote selected text",
-  "action.quoteTooltip": "Insert quoted excerpt into composer",
   "action.copyQuote": "Copy as quote",
   "action.copied": "Copied",
-  "action.removeQuote": "Remove quote from input",
   "action.removeQuoteNamed": (preview) => `Remove quote: ${preview}`,
   "action.clearAll": "Clear all",
   "popover.ariaLabel": "Quick Quote actions",
@@ -1101,10 +1097,8 @@ var EN_MESSAGES = {
 var PL_MESSAGES = {
   "action.quote": "Cytuj",
   "action.quoteSelection": "Cytuj zaznaczony tekst",
-  "action.quoteTooltip": "Wstaw zaznaczony cytat do pola tekstowego",
   "action.copyQuote": "Kopiuj jako cytat",
   "action.copied": "Skopiowano",
-  "action.removeQuote": "Usu\u0144 cytat z pola tekstowego",
   "action.removeQuoteNamed": (preview) => `Usu\u0144 cytat: ${preview}`,
   "action.clearAll": "Wyczy\u015B\u0107 wszystko",
   "popover.ariaLabel": "Akcje Quick Quote",
@@ -1160,13 +1154,13 @@ function useQuickQuoteI18n() {
 }
 
 // src/components/QuickQuotePopover.tsx
-import { Button, cn as cn2, icons, Kbd, Popover, PopoverContent, PopoverTrigger, Tip, useValue } from "@hermes/plugin-sdk";
+import { Button, cn as cn2, icons, KbdGroup, Popover, PopoverContent, PopoverTrigger, Tip, useValue } from "@hermes/plugin-sdk";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 // src/shortcut.ts
 import { formatModifierToken } from "@hermes/plugin-sdk";
 var DEFAULT_QUOTE_COMBO = "alt+q";
-function formatQuoteShortcut() {
+function quoteShortcutKeys() {
   let alt = "Alt";
   try {
     if (typeof formatModifierToken === "function") {
@@ -1174,7 +1168,7 @@ function formatQuoteShortcut() {
     }
   } catch {
   }
-  return alt.length === 1 ? `${alt}Q` : `${alt}+Q`;
+  return [alt, "Q"];
 }
 
 // src/components/QuoteMarkIcon.tsx
@@ -1210,7 +1204,14 @@ function QuickQuotePopover() {
   const [originOffset, setOriginOffset] = useState({ x: 0, y: 0 });
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef(null);
+  const mountedRef = useRef(true);
   const selectionKey = selection?.selectionKey ?? null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     setCopied(false);
     return () => {
@@ -1230,13 +1231,13 @@ function QuickQuotePopover() {
   }, [selection]);
   const CopyIcon = icons.Copy;
   const CheckIcon = icons.Check;
-  const shortcutLabel = formatQuoteShortcut();
+  const shortcutKeys = quoteShortcutKeys();
   const handleQuote = () => {
     void quoteSelection($activeSelection.get());
   };
   const handleCopy = () => {
     void copySelectionAsQuote($activeSelection.get()).then((ok) => {
-      if (!ok || typeof window === "undefined") return;
+      if (!ok || !mountedRef.current || typeof window === "undefined") return;
       setCopied(true);
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
@@ -1283,7 +1284,7 @@ function QuickQuotePopover() {
               }
             }
           ) }),
-          /* @__PURE__ */ jsx2(
+          /* @__PURE__ */ jsxs2(
             PopoverContent,
             {
               align: "center",
@@ -1300,44 +1301,47 @@ function QuickQuotePopover() {
               side: selection.anchor.preferredSide,
               sideOffset: 8,
               updatePositionStrategy: "always",
-              children: /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-0.5", "data-quickquote-ui": "actions", children: [
-                /* @__PURE__ */ jsx2(Tip, { label: t("action.quoteTooltip"), side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsxs2(
-                  Button,
-                  {
-                    "aria-label": t("action.quoteSelection"),
-                    className: "h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover) active:scale-95",
-                    "data-quickquote-action": "quote",
-                    onClick: handleQuote,
-                    onMouseDown: (event) => event.preventDefault(),
-                    size: "xs",
-                    type: "button",
-                    variant: "ghost",
-                    children: [
-                      /* @__PURE__ */ jsx2(QuoteMarkIcon, { className: "text-(--ui-accent)" }),
-                      /* @__PURE__ */ jsx2("span", { children: t("action.quote") }),
-                      /* @__PURE__ */ jsx2(Kbd, { className: "ml-0.5 opacity-80", size: "sm", children: shortcutLabel })
-                    ]
-                  }
-                ) }),
-                /* @__PURE__ */ jsx2("span", { "aria-hidden": "true", className: "mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)" }),
-                /* @__PURE__ */ jsx2(Tip, { label: copyLabel, side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsx2(
-                  Button,
-                  {
-                    "aria-label": copyLabel,
-                    className: cn2(
-                      "size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground active:scale-95",
-                      copied && "text-(--ui-green)"
-                    ),
-                    "data-quickquote-action": "copy",
-                    onClick: handleCopy,
-                    onMouseDown: (event) => event.preventDefault(),
-                    size: "icon-xs",
-                    type: "button",
-                    variant: "ghost",
-                    children: copied ? /* @__PURE__ */ jsx2(CheckIcon, { className: "size-3.5" }) : /* @__PURE__ */ jsx2(CopyIcon, { className: "size-3.5" })
-                  }
-                ) })
-              ] })
+              children: [
+                /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-0.5", "data-quickquote-ui": "actions", children: [
+                  /* @__PURE__ */ jsxs2(
+                    Button,
+                    {
+                      "aria-label": t("action.quoteSelection"),
+                      className: "h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover)",
+                      "data-quickquote-action": "quote",
+                      onClick: handleQuote,
+                      onMouseDown: (event) => event.preventDefault(),
+                      size: "xs",
+                      type: "button",
+                      variant: "ghost",
+                      children: [
+                        /* @__PURE__ */ jsx2(QuoteMarkIcon, { className: "text-(--ui-accent)" }),
+                        /* @__PURE__ */ jsx2("span", { children: t("action.quote") }),
+                        /* @__PURE__ */ jsx2(KbdGroup, { "aria-hidden": "true", className: "ml-0.5 opacity-80", keys: shortcutKeys, size: "sm" })
+                      ]
+                    }
+                  ),
+                  /* @__PURE__ */ jsx2("span", { "aria-hidden": "true", className: "mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)" }),
+                  /* @__PURE__ */ jsx2(Tip, { label: copyLabel, side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsx2(
+                    Button,
+                    {
+                      "aria-label": copyLabel,
+                      className: cn2(
+                        "size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground",
+                        copied && "text-(--ui-green)"
+                      ),
+                      "data-quickquote-action": "copy",
+                      onClick: handleCopy,
+                      onMouseDown: (event) => event.preventDefault(),
+                      size: "icon-xs",
+                      type: "button",
+                      variant: "ghost",
+                      children: copied ? /* @__PURE__ */ jsx2(CheckIcon, { className: "size-3.5" }) : /* @__PURE__ */ jsx2(CopyIcon, { className: "size-3.5" })
+                    }
+                  ) })
+                ] }),
+                /* @__PURE__ */ jsx2("span", { "aria-live": "polite", className: "sr-only", role: "status", children: copied ? t("action.copied") : "" })
+              ]
             }
           )
         ]
@@ -1355,29 +1359,33 @@ function tipPreview(raw) {
   return flat.length > TIP_PREVIEW_MAX ? `${flat.slice(0, TIP_PREVIEW_MAX - 1)}\u2026` : flat;
 }
 function QuoteStripRow({
+  disabled,
   entry,
   onRemove,
   t
 }) {
   const XIcon = icons2.X;
+  const fullText = tipPreview(entry.rawText);
+  const hiddenText = entry.lineCount > 1 || fullText !== entry.preview ? fullText : void 0;
   return /* @__PURE__ */ jsxs3("div", { className: "flex min-w-0 items-center gap-1.5 rounded-md py-px", "data-quickquote-ui": "strip-row", children: [
     /* @__PURE__ */ jsx3("span", { "aria-hidden": "true", className: "w-0.5 shrink-0 self-stretch rounded-full bg-(--ui-accent)" }),
     entry.isCode ? /* @__PURE__ */ jsx3("span", { className: "inline-flex shrink-0 items-center rounded bg-(--ui-bg-quaternary) px-1 py-px font-mono text-[0.625rem] text-(--ui-text-secondary)", children: entry.codeLanguage || t("strip.code") }) : null,
-    /* @__PURE__ */ jsx3(Tip2, { label: tipPreview(entry.rawText), side: "top", children: /* @__PURE__ */ jsx3("span", { className: "min-w-0 flex-1 truncate text-[0.7rem] text-muted-foreground/88", children: entry.preview }) }),
+    /* @__PURE__ */ jsx3(Tip2, { label: hiddenText, side: "top", children: /* @__PURE__ */ jsx3("span", { className: "min-w-0 flex-1 truncate text-[0.7rem] text-muted-foreground/88", children: entry.preview }) }),
     entry.lineCount > 1 ? /* @__PURE__ */ jsx3("span", { className: "shrink-0 font-mono text-[0.625rem] tabular-nums text-(--ui-text-tertiary)", children: t("strip.lines", entry.lineCount) }) : null,
-    /* @__PURE__ */ jsx3(Tip2, { label: t("action.removeQuote"), side: "top", children: /* @__PURE__ */ jsx3(
+    /* @__PURE__ */ jsx3(
       Button2,
       {
         "aria-label": t("action.removeQuoteNamed", entry.preview),
-        className: "size-5 shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground",
+        className: "shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground",
         "data-quickquote-action": "remove-quote",
+        disabled,
         onClick: () => onRemove(entry),
         size: "icon-xs",
         type: "button",
         variant: "ghost",
         children: /* @__PURE__ */ jsx3(XIcon, { className: "size-3" })
       }
-    ) })
+    )
   ] });
 }
 function isMarkerVisible(el) {
@@ -1389,17 +1397,17 @@ function ComposerQuoteSurface() {
   const settings = useValue2($settings);
   const quotesBySession = useValue2($quotesBySession);
   const popoverHostToken = useValue2($popoverHostToken);
+  useValue2($surfaceRevision);
   const t = useQuickQuoteI18n();
   const instanceToken = useId();
   const markerRef = useRef2(null);
   const stripKey = sessionKeyForComposer(session);
   const composerAddress = composerAddressForComposer(session);
   useLayoutEffect2(() => {
-    const marker = markerRef.current;
-    const composerTarget = marker?.closest("[data-composer-target]")?.getAttribute("data-composer-target") ?? null;
     registerComposerSurface({
       token: instanceToken,
-      composerTarget,
+      // Read live: a popped-out composer is re-parented, so cache nothing.
+      getComposerTarget: () => markerRef.current?.closest("[data-composer-target]")?.getAttribute("data-composer-target") ?? null,
       sessionId: session.sessionId,
       storedSessionId: session.storedSessionId,
       isVisible: () => isMarkerVisible(markerRef.current)
@@ -1411,6 +1419,7 @@ function ComposerQuoteSurface() {
   }, [stripKey, composerAddress]);
   const entries = quotesBySession[stripKey] ?? [];
   const showStrip = settings.showComposerStrip && entries.length > 0;
+  const locked = isStripKeyAmbiguous(stripKey);
   return /* @__PURE__ */ jsxs3(Fragment2, { children: [
     /* @__PURE__ */ jsx3("span", { "data-quickquote-ui": "surface-marker", hidden: true, ref: markerRef }),
     popoverHostToken === instanceToken ? /* @__PURE__ */ jsx3(QuickQuotePopover, {}) : null,
@@ -1436,6 +1445,7 @@ function ComposerQuoteSurface() {
               {
                 className: "h-6 shrink-0 rounded-md px-2 text-[0.68rem]",
                 "data-quickquote-action": "clear-all",
+                disabled: locked,
                 onClick: () => void clearTrackedQuotes(stripKey, composerAddress),
                 size: "micro",
                 type: "button",
@@ -1447,6 +1457,7 @@ function ComposerQuoteSurface() {
           /* @__PURE__ */ jsx3("div", { className: "flex max-h-32 min-w-0 flex-col gap-0.5 overflow-y-auto pb-0.5", children: entries.map((entry) => /* @__PURE__ */ jsx3(
             QuoteStripRow,
             {
+              disabled: locked,
               entry,
               onRemove: (item) => void removeTrackedQuote(stripKey, item, composerAddress),
               t
@@ -1460,7 +1471,7 @@ function ComposerQuoteSurface() {
 }
 
 // src/components/SettingsPage.tsx
-import { Kbd as Kbd2, ListRow, SegmentedControl, ToggleRow, useValue as useValue3 } from "@hermes/plugin-sdk";
+import { KbdGroup as KbdGroup2, ListRow, SegmentedControl, ToggleRow, useValue as useValue3 } from "@hermes/plugin-sdk";
 import { jsx as jsx4, jsxs as jsxs4 } from "react/jsx-runtime";
 var SAMPLE_CODE = "const next = composeDraftWithQuote(draft, block)";
 var PREVIEW_CLASS = "min-w-0 overflow-x-auto whitespace-pre-wrap rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quaternary) p-2.5 font-mono text-xs leading-relaxed text-(--ui-text-secondary)";
@@ -1541,7 +1552,7 @@ function QuickQuoteSettingsPage() {
     /* @__PURE__ */ jsx4(
       ListRow,
       {
-        action: /* @__PURE__ */ jsx4(Kbd2, { children: formatQuoteShortcut() }),
+        action: /* @__PURE__ */ jsx4(KbdGroup2, { keys: quoteShortcutKeys() }),
         description: t("settings.shortcut.description"),
         title: t("settings.shortcut.title")
       }
@@ -1568,6 +1579,7 @@ var SELECTION_SETTLE_MS = 45;
 var POINTER_SETTLE_MS = 15;
 var KEYBOARD_SETTLE_MS = 20;
 var DRAFT_SYNC_DEBOUNCE_MS = 160;
+var TRACKED_DRAFT_WATCH_MS = 1e3;
 var TURN_START_EVENT = "message.start";
 function registerQuickQuote(ctx) {
   initStorage(ctx.storage);
@@ -1599,7 +1611,7 @@ function registerQuickQuote(ctx) {
   };
   const refreshSelectionNow = () => {
     if (typeof window === "undefined") return;
-    const next = captureValidSelection(window.getSelection(), $settings.get().sources);
+    const next = bindSelectionOwner(captureValidSelection(window.getSelection(), $settings.get().sources));
     const prev = $activeSelection.get();
     if (!next) {
       if (prev !== null) $activeSelection.set(null);
@@ -1774,6 +1786,9 @@ function registerQuickQuote(ctx) {
     });
   }
   ctx.onEvent?.(TURN_START_EVENT, () => scheduleDraftSync());
+  ctx.setInterval(() => {
+    if (hasAnyTrackedQuotes()) void syncAllTrackedSessions();
+  }, TRACKED_DRAFT_WATCH_MS);
   ctx.onDispose(() => {
     clearSelectionTimer();
     clearDraftSyncTimer();

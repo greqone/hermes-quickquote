@@ -24,7 +24,8 @@ export interface QuotedEntry {
 
 export interface RegisteredComposerSurface {
   readonly token: string
-  readonly composerTarget: string | null
+  /** Live `data-composer-target` of the chat surface this composer sits in (re-read: pop-out moves it). */
+  readonly getComposerTarget: () => string | null
   readonly sessionId: string | null
   readonly storedSessionId: string | null
   /** Live visibility probe (keep-alive panes hide without unmounting). */
@@ -42,8 +43,8 @@ function surfaceVisible(surface: RegisteredComposerSurface): boolean {
 export interface ResolvedQuoteDestination {
   /** Key in `$quotesBySession` (matches `sessionKeyForComposer`). */
   readonly stripKey: string
-  /** Address passed to `host.composer.*`: stored/runtime id, `'new'` for fresh draft, or `null`. */
-  readonly composerAddress: string | null
+  /** Address passed to `host.composer.*`: stored/runtime id, or `'new'` for the fresh draft. */
+  readonly composerAddress: string
   /** True when two mounted surfaces share the same session id, making host bus routing ambiguous. */
   readonly ambiguous: boolean
 }
@@ -68,6 +69,14 @@ let pluginGeneration = 0
 let lastCapturedSnapshot: { selection: CapturedSelection; capturedAt: number } | null = null
 const mountedSurfaces = new Map<string, RegisteredComposerSurface>()
 
+function surfaceTarget(surface: RegisteredComposerSurface): string | null {
+  try {
+    return surface.getComposerTarget()
+  } catch {
+    return null
+  }
+}
+
 export const $settings = atom<QuickQuoteSettings>({ ...DEFAULT_SETTINGS })
 export const $activeSelection = atom<CapturedSelection | null>(null)
 export const $quotesBySession = atom<Record<string, readonly QuotedEntry[]>>({})
@@ -77,6 +86,8 @@ export const $quotesBySession = atom<Record<string, readonly QuotedEntry[]>>({})
  * visible floating popover renders.
  */
 export const $popoverHostToken = atom<string | null>(null)
+/** Bumped whenever the set of mounted composer surfaces changes (drives duplicate-owner UI guards). */
+export const $surfaceRevision = atom(0)
 
 export function getPluginGeneration(): number {
   return pluginGeneration
@@ -123,7 +134,7 @@ function reelectPopoverHost(): void {
   // Prefer the visible surface matching the active selection's composer target,
   // then any visible surface, then any mounted surface as fallback.
   const matchingVisible = activeSel?.composerTarget
-    ? surfaces.find((s) => s.composerTarget === activeSel.composerTarget && surfaceVisible(s))
+    ? surfaces.find((s) => surfaceTarget(s) === activeSel.composerTarget && surfaceVisible(s))
     : undefined
   const current = $popoverHostToken.get()
   const currentSurface = current ? mountedSurfaces.get(current) : undefined
@@ -147,13 +158,25 @@ function reelectPopoverHost(): void {
 }
 
 export function registerComposerSurface(surface: RegisteredComposerSurface): void {
+  const previous = mountedSurfaces.get(surface.token)
+  // A composer now showing a different session: a remembered palette snapshot
+  // may belong to the session that just left, so it is no longer quotable.
+  if (previous && surfaceSessionId(previous) !== surfaceSessionId(surface)) {
+    clearRememberedSelection()
+  }
   mountedSurfaces.set(surface.token, surface)
+  $surfaceRevision.set($surfaceRevision.get() + 1)
   reelectPopoverHost()
 }
 
 export function unregisterComposerSurface(token: string): void {
   mountedSurfaces.delete(token)
+  $surfaceRevision.set($surfaceRevision.get() + 1)
   reelectPopoverHost()
+}
+
+function surfaceSessionId(surface: RegisteredComposerSurface): string | null {
+  return surface.storedSessionId ?? surface.sessionId
 }
 
 export function ensurePopoverHostForSelection(): void {
@@ -272,13 +295,22 @@ function hasDuplicateMountedSession(id: string): boolean {
 }
 
 /**
- * Resolve both the strip key and the SDK `host.composer` address for a captured
- * selection, pinning ownership to the exact mounted chat surface where the user
- * selected text rather than guessing from global state.
+ * True when more than one mounted composer answers for the session behind
+ * `stripKey`. Desktop lets the first matching subscriber claim id-addressed
+ * draft requests, so reads/writes could land in the composer the user did not
+ * act on — every destructive or reconciling operation fails closed instead.
  */
-export function resolveDestinationForSelection(selection: CapturedSelection): ResolvedQuoteDestination {
-  const target = selection.composerTarget
+export function isStripKeyAmbiguous(stripKey: string): boolean {
+  return stripKey !== FRESH_SESSION_KEY && hasDuplicateMountedSession(stripKey)
+}
 
+/**
+ * Resolve the strip key and `host.composer` address for a captured selection
+ * from the exact mounted chat surface the text was selected in. Returns null
+ * when no mounted composer owns that surface — a selection is never routed by
+ * global focus/active-session state.
+ */
+export function resolveDestinationForSelection(selection: CapturedSelection): ResolvedQuoteDestination | null {
   // 1. Split tile (`tile:<storedSessionId>`): explicit session identity.
   if (selection.sessionTarget) {
     const id = selection.sessionTarget
@@ -289,61 +321,38 @@ export function resolveDestinationForSelection(selection: CapturedSelection): Re
     }
   }
 
-  // 2. Look up the exact mounted ComposerQuoteSurface matching `composerTarget` (e.g. 'main').
-  if (target) {
-    const candidates = Array.from(mountedSurfaces.values()).filter((s) => s.composerTarget === target)
-    const surface = candidates.find(surfaceVisible) ?? candidates[0]
-    if (surface) {
-      const id = surface.storedSessionId ?? surface.sessionId
-      if (!id) {
-        return {
-          stripKey: FRESH_SESSION_KEY,
-          composerAddress: 'new',
-          ambiguous: false
-        }
-      }
-      return {
-        stripKey: normalizeSessionKey(id),
-        composerAddress: id,
-        ambiguous: hasDuplicateMountedSession(id)
-      }
-    }
-  }
+  // 2. The mounted composer whose chat surface holds the selection (e.g. 'main').
+  const target = selection.composerTarget
+  if (!target) return null
 
-  // 3. Fallback to real public `host.state` atoms (`focusedStoredSessionId`,
-  //    `focusedSessionId`, `activeSessionId`) when no composer surface registered yet.
-  const focusedStored = host.state?.focusedStoredSessionId?.get?.() ?? null
-  if (focusedStored) {
-    return {
-      stripKey: normalizeSessionKey(focusedStored),
-      composerAddress: focusedStored,
-      ambiguous: hasDuplicateMountedSession(focusedStored)
-    }
-  }
+  const candidates = Array.from(mountedSurfaces.values()).filter((s) => surfaceTarget(s) === target)
+  const visible = candidates.filter(surfaceVisible)
+  // Keep-alive tabs can mount several hidden primary composers; only a single
+  // visible owner is unambiguous.
+  const surface = visible.length === 1 ? visible[0] : candidates.length === 1 ? candidates[0] : undefined
+  if (!surface) return null
 
-  const focusedRuntime = host.state?.focusedSessionId?.get?.() ?? null
-  if (focusedRuntime) {
-    return {
-      stripKey: normalizeSessionKey(focusedRuntime),
-      composerAddress: focusedRuntime,
-      ambiguous: hasDuplicateMountedSession(focusedRuntime)
-    }
+  const id = surfaceSessionId(surface)
+  if (!id) {
+    return { stripKey: FRESH_SESSION_KEY, composerAddress: 'new', ambiguous: false }
   }
-
-  const activeRuntime = host.state?.activeSessionId?.get?.() ?? null
-  if (activeRuntime) {
-    return {
-      stripKey: normalizeSessionKey(activeRuntime),
-      composerAddress: activeRuntime,
-      ambiguous: hasDuplicateMountedSession(activeRuntime)
-    }
-  }
-
   return {
-    stripKey: FRESH_SESSION_KEY,
-    composerAddress: 'new',
-    ambiguous: false
+    stripKey: normalizeSessionKey(id),
+    composerAddress: id,
+    ambiguous: hasDuplicateMountedSession(id)
   }
+}
+
+/**
+ * Stamp a fresh capture with the session that owns its thread right now, or
+ * drop it (null) when no composer owns it. Quoting later re-resolves and
+ * refuses when the owner changed in between.
+ */
+export function bindSelectionOwner(selection: CapturedSelection | null): CapturedSelection | null {
+  if (!selection) return null
+  const dest = resolveDestinationForSelection(selection)
+  if (!dest) return null
+  return { ...selection, ownerKey: dest.stripKey, selectionKey: `${selection.selectionKey}|${dest.stripKey}` }
 }
 
 /**

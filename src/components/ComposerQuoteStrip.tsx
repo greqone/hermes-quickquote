@@ -7,7 +7,9 @@ import {
   $popoverHostToken,
   $quotesBySession,
   $settings,
+  $surfaceRevision,
   composerAddressForComposer,
+  isStripKeyAmbiguous,
   type QuotedEntry,
   registerComposerSurface,
   sessionKeyForComposer,
@@ -24,15 +26,20 @@ function tipPreview(raw: string): string {
 }
 
 function QuoteStripRow({
+  disabled,
   entry,
   onRemove,
   t
 }: {
+  disabled: boolean
   entry: QuotedEntry
   onRemove: (entry: QuotedEntry) => void
   t: (key: string, ...args: unknown[]) => string
 }) {
   const XIcon = icons.X
+  const fullText = tipPreview(entry.rawText)
+  // Tip only what the row cannot show (DESIGN.md: only truncated text gets a tooltip).
+  const hiddenText = entry.lineCount > 1 || fullText !== entry.preview ? fullText : undefined
 
   return (
     <div className="flex min-w-0 items-center gap-1.5 rounded-md py-px" data-quickquote-ui="strip-row">
@@ -42,7 +49,7 @@ function QuoteStripRow({
           {entry.codeLanguage || t('strip.code')}
         </span>
       ) : null}
-      <Tip label={tipPreview(entry.rawText)} side="top">
+      <Tip label={hiddenText} side="top">
         <span className="min-w-0 flex-1 truncate text-[0.7rem] text-muted-foreground/88">{entry.preview}</span>
       </Tip>
       {entry.lineCount > 1 ? (
@@ -50,19 +57,18 @@ function QuoteStripRow({
           {t('strip.lines', entry.lineCount)}
         </span>
       ) : null}
-      <Tip label={t('action.removeQuote')} side="top">
-        <Button
-          aria-label={t('action.removeQuoteNamed', entry.preview)}
-          className="size-5 shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground"
-          data-quickquote-action="remove-quote"
-          onClick={() => onRemove(entry)}
-          size="icon-xs"
-          type="button"
-          variant="ghost"
-        >
-          <XIcon className="size-3" />
-        </Button>
-      </Tip>
+      <Button
+        aria-label={t('action.removeQuoteNamed', entry.preview)}
+        className="shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground"
+        data-quickquote-action="remove-quote"
+        disabled={disabled}
+        onClick={() => onRemove(entry)}
+        size="icon-xs"
+        type="button"
+        variant="ghost"
+      >
+        <XIcon className="size-3" />
+      </Button>
     </div>
   )
 }
@@ -86,6 +92,7 @@ export function ComposerQuoteSurface() {
   const settings = useValue($settings)
   const quotesBySession = useValue($quotesBySession)
   const popoverHostToken = useValue($popoverHostToken)
+  useValue($surfaceRevision)
   const t = useQuickQuoteI18n()
   const instanceToken = useId()
   const markerRef = useRef<HTMLSpanElement | null>(null)
@@ -94,11 +101,11 @@ export function ComposerQuoteSurface() {
   const composerAddress = composerAddressForComposer(session)
 
   useLayoutEffect(() => {
-    const marker = markerRef.current
-    const composerTarget = marker?.closest('[data-composer-target]')?.getAttribute('data-composer-target') ?? null
     registerComposerSurface({
       token: instanceToken,
-      composerTarget,
+      // Read live: a popped-out composer is re-parented, so cache nothing.
+      getComposerTarget: () =>
+        markerRef.current?.closest('[data-composer-target]')?.getAttribute('data-composer-target') ?? null,
       sessionId: session.sessionId,
       storedSessionId: session.storedSessionId,
       isVisible: () => isMarkerVisible(markerRef.current)
@@ -113,6 +120,9 @@ export function ComposerQuoteSurface() {
 
   const entries = quotesBySession[stripKey] ?? []
   const showStrip = settings.showComposerStrip && entries.length > 0
+  // The same chat open twice (main + tile): Desktop cannot tell the two drafts
+  // apart by session id, so editing controls stay off until one closes.
+  const locked = isStripKeyAmbiguous(stripKey)
 
   return (
     <>
@@ -142,6 +152,7 @@ export function ComposerQuoteSurface() {
               <Button
                 className="h-6 shrink-0 rounded-md px-2 text-[0.68rem]"
                 data-quickquote-action="clear-all"
+                disabled={locked}
                 onClick={() => void clearTrackedQuotes(stripKey, composerAddress)}
                 size="micro"
                 type="button"
@@ -154,6 +165,7 @@ export function ComposerQuoteSurface() {
           <div className="flex max-h-32 min-w-0 flex-col gap-0.5 overflow-y-auto pb-0.5">
             {entries.map((entry) => (
               <QuoteStripRow
+                disabled={locked}
                 entry={entry}
                 key={entry.id}
                 onRemove={(item) => void removeTrackedQuote(stripKey, item, composerAddress)}

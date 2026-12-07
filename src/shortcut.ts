@@ -4,10 +4,11 @@ import { formatModifierToken } from '@hermes/plugin-sdk'
 export const DEFAULT_QUOTE_COMBO = 'alt+q'
 
 /**
- * Human label for the default quote shortcut, using the host's own modifier
- * glyphs (`⌥` on macOS, `Alt` elsewhere) so it matches every other Kbd in the app.
+ * Keycaps for the default quote shortcut, using the host's own modifier glyphs
+ * (`⌥` on macOS, `Alt` elsewhere) and rendered with `KbdGroup` like every
+ * other chord in the app.
  */
-export function formatQuoteShortcut(): string {
+export function quoteShortcutKeys(): string[] {
   let alt = 'Alt'
   try {
     if (typeof formatModifierToken === 'function') {
@@ -16,5 +17,5 @@ export function formatQuoteShortcut(): string {
   } catch {
     // Older hosts: keep the plain fallback.
   }
-  return alt.length === 1 ? `${alt}Q` : `${alt}+Q`
+  return [alt, 'Q']
 }

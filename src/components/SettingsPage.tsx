@@ -1,9 +1,9 @@
-import { Kbd, ListRow, SegmentedControl, ToggleRow, useValue } from '@hermes/plugin-sdk'
+import { KbdGroup, ListRow, SegmentedControl, ToggleRow, useValue } from '@hermes/plugin-sdk'
 
 import { formatQuoteBlock, type QuoteStyle } from '../format'
 import { useQuickQuoteI18n } from '../i18n'
 import type { QuoteSourceScope } from '../selection'
-import { formatQuoteShortcut } from '../shortcut'
+import { quoteShortcutKeys } from '../shortcut'
 import { $settings, updateSettings } from '../state'
 
 const SAMPLE_CODE = 'const next = composeDraftWithQuote(draft, block)'
@@ -84,7 +84,7 @@ export function QuickQuoteSettingsPage() {
       />
 
       <ListRow
-        action={<Kbd>{formatQuoteShortcut()}</Kbd>}
+        action={<KbdGroup keys={quoteShortcutKeys()} />}
         description={t('settings.shortcut.description')}
         title={t('settings.shortcut.title')}
       />

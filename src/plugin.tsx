@@ -19,8 +19,10 @@ import { DEFAULT_QUOTE_COMBO } from './shortcut'
 import {
   $activeSelection,
   $settings,
+  bindSelectionOwner,
   clearRememberedSelection,
   ensurePopoverHostForSelection,
+  hasAnyTrackedQuotes,
   initStorage,
   rememberCapturedSelection,
   resetAllState,
@@ -32,6 +34,12 @@ const SELECTION_SETTLE_MS = 45
 const POINTER_SETTLE_MS = 15
 const KEYBOARD_SETTLE_MS = 20
 const DRAFT_SYNC_DEBOUNCE_MS = 160
+/**
+ * Safety net while quotes are tracked: a queued send clears the composer only
+ * when the gateway accepts it, which no plugin event reports, so the strip
+ * re-checks the drafts it tracks. Idle (no host calls) when nothing is tracked.
+ */
+const TRACKED_DRAFT_WATCH_MS = 1000
 /** A turn just started: the composer clears right after submit, so reconcile once it has. */
 const TURN_START_EVENT = 'message.start'
 
@@ -71,7 +79,7 @@ function registerQuickQuote(ctx: PluginContext): void {
 
   const refreshSelectionNow = () => {
     if (typeof window === 'undefined') return
-    const next = captureValidSelection(window.getSelection(), $settings.get().sources)
+    const next = bindSelectionOwner(captureValidSelection(window.getSelection(), $settings.get().sources))
     const prev = $activeSelection.get()
 
     if (!next) {
@@ -273,6 +281,10 @@ function registerQuickQuote(ctx: PluginContext): void {
 
   // A turn started (send / queue drain / steer): the composer has been cleared or changed.
   ctx.onEvent?.(TURN_START_EVENT, () => scheduleDraftSync())
+
+  ctx.setInterval(() => {
+    if (hasAnyTrackedQuotes()) void syncAllTrackedSessions()
+  }, TRACKED_DRAFT_WATCH_MS)
 
   ctx.onDispose(() => {
     clearSelectionTimer()

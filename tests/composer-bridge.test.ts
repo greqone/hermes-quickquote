@@ -13,10 +13,12 @@ describe('composer-bridge', () => {
     __mockComposer.reset()
   })
 
-  it('inserts atomically via insertText(block) and parks the caret on a fresh line', async () => {
+  it('appends through the id-addressed draft pair, never the target-routed insert bus', async () => {
     const res = await insertQuoteIntoComposer('sess-1', '> Hello from assistant')
-    expect(res).toEqual({ ok: true, method: 'insertText' })
-    expect(__mockComposer.insertText).toHaveBeenCalledWith('sess-1', '> Hello from assistant', { mode: 'block' })
+    expect(res).toEqual({ ok: true, trackedBlock: '> Hello from assistant' })
+    expect(__mockComposer.insertText).not.toHaveBeenCalled()
+    expect(__mockComposer.getDraft).toHaveBeenCalledWith('sess-1')
+    expect(__mockComposer.setDraft).toHaveBeenCalledWith('sess-1', '> Hello from assistant\n\n')
     expect(__mockComposer.drafts.get('sess-1')).toBe('> Hello from assistant\n\n')
     expect(__mockComposer.focus).toHaveBeenCalledWith('sess-1')
   })
@@ -28,27 +30,32 @@ describe('composer-bridge', () => {
     expect(__mockComposer.drafts.get('sess-1')).toBe('Existing note\n\n> Excerpt\n\n')
   })
 
-  it('never rewrites a draft holding @/slash chip tokens (no setDraft re-hydration)', async () => {
-    __mockComposer.drafts.set('sess-1', 'see @file:src/a.ts')
-    const res = await insertQuoteIntoComposer('sess-1', '> Excerpt')
-    expect(res).toEqual({ ok: true, method: 'insertText' })
-    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
-    expect(__mockComposer.drafts.get('sess-1')).toBe('see @file:src/a.ts\n\n> Excerpt')
+  it('tracks the canonical block the host painted (reference chips re-read as quoted refs)', async () => {
+    __mockComposer.drafts.set('sess-1', 'see @file:`src/a.ts`')
+    // Desktop hydrates `@file:notes.md` into a chip and reads it back fenced.
+    __mockComposer.setDraft.mockImplementationOnce(async (id: string | null, text: string) => {
+      __mockComposer.drafts.set(id ?? '', text.replace('@file:notes.md', '@file:`notes.md`'))
+      return true
+    })
+    const res = await insertQuoteIntoComposer('sess-1', '> See @file:notes.md')
+    expect(res).toEqual({ ok: true, trackedBlock: '> See @file:`notes.md`' })
+    expect(__mockComposer.drafts.get('sess-1')).toBe('see @file:`src/a.ts`\n\n> See @file:`notes.md`\n\n')
+
+    // …so Remove finds exactly what the composer holds.
+    expect(await removeQuoteFromComposer('sess-1', res.trackedBlock!)).toBe('removed')
+    expect(__mockComposer.drafts.get('sess-1')).toBe('see @file:`src/a.ts`')
   })
 
-  it('falls back to getDraft + setDraft when insertText is not acknowledged', async () => {
-    __mockComposer.insertText.mockResolvedValueOnce(false)
-    const res = await insertQuoteIntoComposer('sess-1', '> Fallback excerpt')
-    expect(res).toEqual({ ok: true, method: 'setDraft' })
-    expect(__mockComposer.drafts.get('sess-1')).toBe('> Fallback excerpt\n\n')
-    expect(__mockComposer.focus).toHaveBeenCalledWith('sess-1')
-  })
-
-  it('fails closed when neither verb is acknowledged', async () => {
-    __mockComposer.insertText.mockResolvedValueOnce(false)
+  it('fails closed when no composer answers for the session', async () => {
     __mockComposer.getDraft.mockResolvedValueOnce(null)
-    const res = await insertQuoteIntoComposer('tile:gone', '> lost')
-    expect(res).toEqual({ ok: false, method: 'none' })
+    expect(await insertQuoteIntoComposer('gone', '> lost')).toEqual({ ok: false, trackedBlock: null })
+    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
+  })
+
+  it('fails closed when the host rejects the write', async () => {
+    __mockComposer.setDraft.mockResolvedValueOnce(false)
+    expect(await insertQuoteIntoComposer('sess-1', '> nope')).toEqual({ ok: false, trackedBlock: null })
+    expect(__mockComposer.focus).not.toHaveBeenCalled()
   })
 
   it('removes a single quote from the live draft and ACKs "removed"', async () => {

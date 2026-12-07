@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   composeDraftWithQuote,
   createQuotePreview,
+  findExactBlockOccurrences,
   formatQuoteBlock,
   normalizeQuotedText,
   removeQuoteFromDraft
@@ -117,6 +118,32 @@ describe('composeDraftWithQuote & removeQuoteFromDraft', () => {
       nextDraft: '> Point A\n\n',
       removed: true
     })
+  })
+
+  it('never removes an identical paragraph the user typed before the quote', () => {
+    // Manual `> same` + note, then Quick Quote appends `> same`.
+    const draft = composeDraftWithQuote('> same\n\nmy note', '> same')
+    expect(draft).toBe('> same\n\nmy note\n\n> same\n\n')
+    expect(removeQuoteFromDraft(draft, '> same')).toEqual({ nextDraft: '> same\n\nmy note', removed: true })
+  })
+
+  it('never cuts a longer quote that merely starts with the removed one', () => {
+    const d1 = composeDraftWithQuote('', '> alpha\n> beta')
+    const d2 = composeDraftWithQuote(d1, '> alpha')
+    expect(findExactBlockOccurrences(d2, '> alpha')).toEqual([d2.lastIndexOf('> alpha')])
+    expect(removeQuoteFromDraft(d2, '> alpha')).toEqual({ nextDraft: '> alpha\n> beta\n\n', removed: true })
+    // Once the short quote is gone it is "not found" — the long block is safe.
+    expect(removeQuoteFromDraft('> alpha\n> beta\n\n', '> alpha')).toEqual({
+      nextDraft: '> alpha\n> beta\n\n',
+      removed: false
+    })
+  })
+
+  it('targets occurrences from the end so duplicate quotes map to the right copy', () => {
+    const draft = '> dup\n\nbetween\n\n> dup\n\n'
+    expect(removeQuoteFromDraft(draft, '> dup', 0).nextDraft).toBe('> dup\n\nbetween')
+    expect(removeQuoteFromDraft(draft, '> dup', 1).nextDraft).toBe('between\n\n> dup\n\n')
+    expect(removeQuoteFromDraft(draft, '> dup', 2).removed).toBe(false)
   })
 
   it('reports removed=false when quote is no longer in draft', () => {

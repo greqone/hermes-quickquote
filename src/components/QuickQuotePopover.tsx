@@ -1,9 +1,9 @@
-import { Button, cn, icons, Kbd, Popover, PopoverContent, PopoverTrigger, Tip, useValue } from '@hermes/plugin-sdk'
+import { Button, cn, icons, KbdGroup, Popover, PopoverContent, PopoverTrigger, Tip, useValue } from '@hermes/plugin-sdk'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { copySelectionAsQuote, quoteSelection } from '../actions'
 import { useQuickQuoteI18n } from '../i18n'
-import { formatQuoteShortcut } from '../shortcut'
+import { quoteShortcutKeys } from '../shortcut'
 import { $activeSelection } from '../state'
 import { QuoteMarkIcon } from './QuoteMarkIcon'
 
@@ -26,7 +26,15 @@ export function QuickQuotePopover() {
   const [originOffset, setOriginOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const [copied, setCopied] = useState(false)
   const copiedTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
   const selectionKey = selection?.selectionKey ?? null
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Fresh selection → fresh copy state; always drop a pending feedback timer.
   useEffect(() => {
@@ -52,7 +60,7 @@ export function QuickQuotePopover() {
 
   const CopyIcon = icons.Copy
   const CheckIcon = icons.Check
-  const shortcutLabel = formatQuoteShortcut()
+  const shortcutKeys = quoteShortcutKeys()
 
   const handleQuote = () => {
     void quoteSelection($activeSelection.get())
@@ -60,7 +68,8 @@ export function QuickQuotePopover() {
 
   const handleCopy = () => {
     void copySelectionAsQuote($activeSelection.get()).then((ok) => {
-      if (!ok || typeof window === 'undefined') return
+      // The clipboard write is async: the popover may be gone by now.
+      if (!ok || !mountedRef.current || typeof window === 'undefined') return
       setCopied(true)
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current)
@@ -123,30 +132,26 @@ export function QuickQuotePopover() {
             updatePositionStrategy="always"
           >
             <div className="flex items-center gap-0.5" data-quickquote-ui="actions">
-              <Tip label={t('action.quoteTooltip')} side={selection.anchor.preferredSide}>
-                <Button
-                  aria-label={t('action.quoteSelection')}
-                  className="h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover) active:scale-95"
-                  data-quickquote-action="quote"
-                  onClick={handleQuote}
-                  onMouseDown={(event) => event.preventDefault()}
-                  size="xs"
-                  type="button"
-                  variant="ghost"
-                >
-                  <QuoteMarkIcon className="text-(--ui-accent)" />
-                  <span>{t('action.quote')}</span>
-                  <Kbd className="ml-0.5 opacity-80" size="sm">
-                    {shortcutLabel}
-                  </Kbd>
-                </Button>
-              </Tip>
+              <Button
+                aria-label={t('action.quoteSelection')}
+                className="h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover)"
+                data-quickquote-action="quote"
+                onClick={handleQuote}
+                onMouseDown={(event) => event.preventDefault()}
+                size="xs"
+                type="button"
+                variant="ghost"
+              >
+                <QuoteMarkIcon className="text-(--ui-accent)" />
+                <span>{t('action.quote')}</span>
+                <KbdGroup aria-hidden="true" className="ml-0.5 opacity-80" keys={shortcutKeys} size="sm" />
+              </Button>
               <span aria-hidden="true" className="mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)" />
               <Tip label={copyLabel} side={selection.anchor.preferredSide}>
                 <Button
                   aria-label={copyLabel}
                   className={cn(
-                    'size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground active:scale-95',
+                    'size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground',
                     copied && 'text-(--ui-green)'
                   )}
                   data-quickquote-action="copy"
@@ -160,6 +165,9 @@ export function QuickQuotePopover() {
                 </Button>
               </Tip>
             </div>
+            <span aria-live="polite" className="sr-only" role="status">
+              {copied ? t('action.copied') : ''}
+            </span>
           </PopoverContent>
         </Popover>
       ) : null}

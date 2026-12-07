@@ -13,13 +13,16 @@ import {
   $quotesBySession,
   $settings,
   clearRememberedSelection,
+  bindSelectionOwner,
   clearSessionQuotes,
   composerAddressFromStripKey,
   dropQuoteEntry,
   FRESH_SESSION_KEY,
   getPluginGeneration,
   getRecentCapturedSelection,
+  isStripKeyAmbiguous,
   normalizeSessionKey,
+  type ResolvedQuoteDestination,
   pruneQuotesNotInDraft,
   type QuotedEntry,
   recordQuoteForSession,
@@ -31,10 +34,21 @@ function resolveActionSelection(explicit?: CapturedSelection | null): CapturedSe
   const active = $activeSelection.get()
   if (active) return active
   if (typeof window !== 'undefined') {
-    const live = captureValidSelection(window.getSelection(), $settings.get().sources)
+    const live = bindSelectionOwner(captureValidSelection(window.getSelection(), $settings.get().sources))
     if (live) return live
   }
   return getRecentCapturedSelection()
+}
+
+/**
+ * The destination a bound selection may be written to: the composer that owned
+ * its thread at capture time, still owning it now, and mounted exactly once.
+ */
+function quotableDestination(selection: CapturedSelection): ResolvedQuoteDestination | null {
+  if (!selection.ownerKey) return null
+  const dest = resolveDestinationForSelection(selection)
+  if (!dest || dest.ambiguous || dest.stripKey !== selection.ownerKey) return null
+  return dest
 }
 
 /**
@@ -64,26 +78,32 @@ export async function quoteSelection(explicit?: CapturedSelection | null): Promi
     return false
   }
 
-  const dest = resolveDestinationForSelection(selection)
-  // Fail closed when the same session is mounted in multiple visible surfaces
-  // simultaneously so we never write into an unintended composer instance.
-  if (dest.ambiguous) {
+  if (!quotableDestination(selection)) {
     return false
   }
 
-  return enqueueComposerOp(dest.stripKey, async () => {
+  const ownerKey = selection.ownerKey as string
+
+  return enqueueComposerOp(ownerKey, async () => {
     if (gen !== getPluginGeneration()) {
       return false
     }
 
+    // Re-resolve right before writing: the queue may have waited on an earlier
+    // operation while the user switched the composer to another chat.
+    const dest = quotableDestination(selection)
+    if (!dest) {
+      return false
+    }
+
     const result = await insertQuoteIntoComposer(dest.composerAddress, formattedBlock)
-    if (!result.ok || gen !== getPluginGeneration()) {
+    if (!result.ok || !result.trackedBlock || gen !== getPluginGeneration()) {
       return false
     }
 
     recordQuoteForSession(dest.stripKey, {
       rawText: selection.text,
-      formattedBlock,
+      formattedBlock: result.trackedBlock,
       isCode: selection.isCode,
       codeLanguage: selection.codeLanguage
     })
@@ -175,21 +195,23 @@ export async function removeTrackedQuote(
   const address = composerAddress ?? composerAddressFromStripKey(key)
 
   return enqueueComposerOp(key, async () => {
-    if (gen !== getPluginGeneration()) return false
+    if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false
 
     const list = $quotesBySession.get()[key] ?? []
     const entryIndex = list.findIndex((item) => item.id === entry.id)
     if (entryIndex === -1) return false
 
-    // Compute exact 0-based occurrence index among tracked entries with identical formattedBlock.
-    let occurrenceIndex = 0
-    for (let i = 0; i < entryIndex; i += 1) {
+    // Quotes are appended, so tracked copies are the TRAILING occurrences of
+    // their text: count identical tracked entries after this one and remove
+    // that many-from-the-end. Identical text the user wrote earlier is never hit.
+    let fromEnd = 0
+    for (let i = entryIndex + 1; i < list.length; i += 1) {
       if (list[i]?.formattedBlock === entry.formattedBlock) {
-        occurrenceIndex += 1
+        fromEnd += 1
       }
     }
 
-    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, occurrenceIndex)
+    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, fromEnd)
     if (gen !== getPluginGeneration()) return false
 
     if (outcome === 'failed') {
@@ -224,7 +246,7 @@ export async function clearTrackedQuotes(
   const address = composerAddress ?? composerAddressFromStripKey(key)
 
   return enqueueComposerOp(key, async () => {
-    if (gen !== getPluginGeneration()) return false
+    if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false
 
     const existing = $quotesBySession.get()[key] ?? []
     if (existing.length === 0) return false
@@ -277,7 +299,9 @@ export async function syncSessionQuotesWithDraft(
   const address = composerAddress ?? composerAddressFromStripKey(key)
 
   await enqueueComposerOp(key, async () => {
-    if (gen !== getPluginGeneration()) return
+    // Two composers answering for one session: the read could come from the
+    // other one, so never prune from it.
+    if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return
     const current = $quotesBySession.get()[key]
     if (!current || current.length === 0) return
 

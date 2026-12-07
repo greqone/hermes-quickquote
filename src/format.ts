@@ -158,11 +158,23 @@ export function formatQuoteBlock(raw: string, opts: FormatQuoteOptions): string 
 }
 
 /**
- * Detect whether text contains `@ref` or leading `/` tokens that Hermes's
- * `host.composer.setDraft` would hydrate into interactive chips.
+ * Compose the next composer draft by appending `quoteBlock` as its own
+ * paragraph. `prefix` is everything that precedes the block, so callers can
+ * locate the block in the host's post-write readback.
  */
-export function hasComposerChipToken(text: string): boolean {
-  return /(?:^|\s)@[\w./:-]+/.test(text) || /(?:^|\n)\/[a-zA-Z][\w-]*/.test(text)
+export function composeDraftParts(existingDraft: string, quoteBlock: string): { prefix: string; draft: string } {
+  const block = quoteBlock.trim()
+  if (!block) return { prefix: existingDraft, draft: existingDraft }
+
+  if (existingDraft.trim().length === 0) {
+    return { prefix: '', draft: `${block}\n\n` }
+  }
+
+  const trimmedEnd = existingDraft.replace(/[ \t]+$/g, '')
+  const sep = trimmedEnd.endsWith('\n\n') ? '' : trimmedEnd.endsWith('\n') ? '\n' : '\n\n'
+  const prefix = `${trimmedEnd}${sep}`
+
+  return { prefix, draft: `${prefix}${block}\n\n` }
 }
 
 /**
@@ -170,28 +182,28 @@ export function hasComposerChipToken(text: string): boolean {
  * a blank line ready for the user's follow-up comment below.
  */
 export function composeDraftWithQuote(existingDraft: string, quoteBlock: string): string {
-  const block = quoteBlock.trim()
-  if (!block) return existingDraft
-
-  if (existingDraft.trim().length === 0) {
-    return `${block}\n\n`
-  }
-
-  const trimmedEnd = existingDraft.replace(/[ \t]+$/g, '')
-  const sep = trimmedEnd.endsWith('\n\n')
-    ? ''
-    : trimmedEnd.endsWith('\n')
-      ? '\n'
-      : '\n\n'
-
-  return `${trimmedEnd}${sep}${block}\n\n`
+  return composeDraftParts(existingDraft, quoteBlock).draft
 }
 
 /**
- * Find every exact, line-bounded occurrence of `quoteBlock` inside `draft`.
- * Matches ONLY when preceded by start-of-string or `\n` and followed by
- * end-of-string or `\n`, preventing partial matches inside user-edited lines
- * such as `> one two three EXTRA`.
+ * A quote is a paragraph: it starts and ends on line boundaries AND is
+ * separated from its neighbours by a blank line (or the draft edge). This keeps
+ * a short quote (`> alpha`) from matching the first line of a longer quoted
+ * block (`> alpha\n> beta`) or a line the user typed inside another paragraph.
+ */
+function isParagraphBounded(draft: string, start: number, end: number): boolean {
+  if (start > 0 && draft[start - 1] !== '\n') return false
+  if (end < draft.length && draft[end] !== '\n') return false
+  const head = draft.slice(0, start)
+  const tail = draft.slice(end)
+  const headOk = head.trim() === '' || /\n[ \t]*\n$/.test(head)
+  const tailOk = tail.trim() === '' || /^\n[ \t]*\n/.test(tail)
+  return headOk && tailOk
+}
+
+/**
+ * Find every exact, paragraph-bounded occurrence of `quoteBlock` in `draft`,
+ * in source order.
  */
 export function findExactBlockOccurrences(draft: string, quoteBlock: string): number[] {
   const block = quoteBlock.trim()
@@ -203,9 +215,7 @@ export function findExactBlockOccurrences(draft: string, quoteBlock: string): nu
     const idx = draft.indexOf(block, from)
     if (idx === -1) break
     const end = idx + block.length
-    const beforeOk = idx === 0 || draft[idx - 1] === '\n'
-    const afterOk = end === draft.length || draft[end] === '\n'
-    if (beforeOk && afterOk) {
+    if (isParagraphBounded(draft, idx, end)) {
       hits.push(idx)
       from = end
     } else {
@@ -216,33 +226,26 @@ export function findExactBlockOccurrences(draft: string, quoteBlock: string): nu
 }
 
 /**
- * Remove a specific exact, line-bounded occurrence of `quoteBlock` from `draft`
- * while keeping surrounding user prose and other quotes cleanly separated.
- * When `occurrenceIndex` is provided, targets that exact 0-based occurrence;
- * otherwise targets the last intact occurrence. Never mutates edited lines.
+ * Remove one paragraph-bounded occurrence of `quoteBlock`, counted from the END
+ * of the draft (`fromEnd = 0` → the last one).
+ *
+ * Quick Quote only ever appends, so the quotes it inserted are the trailing
+ * occurrences of their text; identical paragraphs the user wrote earlier sit in
+ * front of them and are never selected while tracked copies remain. Returns
+ * `removed: false` (draft untouched) when that occurrence does not exist.
  */
 export function removeQuoteFromDraft(
   draft: string,
   quoteBlock: string,
-  occurrenceIndex?: number
+  fromEnd = 0
 ): { nextDraft: string; removed: boolean } {
   const block = quoteBlock.trim()
-  if (!block || !draft) {
+  if (!block || !draft || fromEnd < 0) {
     return { nextDraft: draft, removed: false }
   }
 
   const hits = findExactBlockOccurrences(draft, block)
-  if (hits.length === 0) {
-    return { nextDraft: draft, removed: false }
-  }
-
-  const targetIdx =
-    typeof occurrenceIndex === 'number'
-      ? occurrenceIndex >= 0 && occurrenceIndex < hits.length
-        ? hits[occurrenceIndex]
-        : undefined
-      : hits[hits.length - 1]
-
+  const targetIdx = hits[hits.length - 1 - fromEnd]
   if (targetIdx === undefined) {
     return { nextDraft: draft, removed: false }
   }
@@ -250,8 +253,8 @@ export function removeQuoteFromDraft(
   const before = draft.slice(0, targetIdx)
   const after = draft.slice(targetIdx + block.length)
 
-  const beforeClean = before.replace(/\n{1,2}$/, '')
-  const afterClean = after.replace(/^\n{1,2}/, '')
+  const beforeClean = before.trim() === '' ? '' : before.replace(/\n\s*$/, '')
+  const afterClean = after.trim() === '' ? '' : after.replace(/^\s*\n/, '')
 
   let combined: string
   if (!beforeClean && !afterClean) {
@@ -259,8 +262,10 @@ export function removeQuoteFromDraft(
   } else if (!beforeClean) {
     combined = afterClean
   } else if (!afterClean) {
-    const looksLikeQuote = beforeClean.trimStart().startsWith('>') || beforeClean.trimEnd().endsWith('</quote>')
-    combined = looksLikeQuote ? `${beforeClean}\n\n` : beforeClean
+    // Still ending on a quote? Keep the blank line so the caret lands below it.
+    const lastLine = beforeClean.slice(beforeClean.lastIndexOf('\n') + 1)
+    const endsOnQuote = lastLine.trimStart().startsWith('>') || lastLine.trimEnd().endsWith('</quote>')
+    combined = endsOnQuote ? `${beforeClean}\n\n` : beforeClean
   } else {
     combined = `${beforeClean}\n\n${afterClean}`
   }

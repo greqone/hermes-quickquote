@@ -20,6 +20,12 @@ export interface CapturedSelection {
   readonly selectionKey: string
   /** Includes viewport coordinates for change detection during reposition. */
   readonly anchorKey: string
+  /**
+   * Strip key of the composer that owned this thread when the selection was
+   * captured (set by `bindSelectionOwner`). A quote is only ever written to
+   * that same session; an unbound selection is never quoted.
+   */
+  readonly ownerKey?: string
 }
 
 const POPOVER_CLEARANCE_TOP_PX = 64

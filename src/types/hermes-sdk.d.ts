@@ -105,7 +105,7 @@ declare module '@hermes/plugin-sdk' {
 
   export interface KeybindContribution {
     id: string
-    category?: 'composer' | 'view' | 'session' | 'profiles' | 'appearance'
+    category?: 'composer' | 'profiles' | 'session' | 'navigation' | 'view'
     defaults?: readonly string[]
     label: string
     run: () => void
@@ -180,7 +180,6 @@ declare module '@hermes/plugin-sdk' {
     variant?: 'default' | 'secondary' | 'ghost' | 'outline' | 'chip' | 'floating' | 'text' | 'textStrong' | 'destructive'
     size?: 'default' | 'xs' | 'sm' | 'lg' | 'inline' | 'micro' | 'icon' | 'icon-xs' | 'icon-compact' | 'icon-sm'
     asChild?: boolean
-    loading?: boolean
   }
   export const Button: React.FC<ButtonProps>
 
@@ -194,6 +193,13 @@ declare module '@hermes/plugin-sdk' {
     variant?: 'default' | 'ghost' | 'capturing' | 'inverted'
   }
   export const Kbd: React.FC<KbdProps>
+
+  export interface KbdGroupProps extends Omit<React.HTMLAttributes<HTMLSpanElement>, 'children'> {
+    keys: string[]
+    size?: 'sm' | 'md'
+    variant?: 'default' | 'ghost' | 'capturing' | 'inverted'
+  }
+  export const KbdGroup: React.FC<KbdGroupProps>
 
   export interface ListRowProps {
     title: React.ReactNode
@@ -270,7 +276,8 @@ declare module '@hermes/plugin-sdk' {
   export const PopoverContent: React.FC<PopoverContentProps>
 
   export interface TipProps {
-    label: React.ReactNode
+    /** Falsy = no tooltip; children render untouched. */
+    label?: React.ReactNode
     side?: 'top' | 'right' | 'bottom' | 'left'
     align?: 'start' | 'center' | 'end'
     sideOffset?: number

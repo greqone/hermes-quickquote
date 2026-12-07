@@ -24,10 +24,8 @@ function formatPolishCount(n: number, one: string, few: string, many: string): s
 const EN_MESSAGES = {
   'action.quote': 'Quote',
   'action.quoteSelection': 'Quote selected text',
-  'action.quoteTooltip': 'Insert quoted excerpt into composer',
   'action.copyQuote': 'Copy as quote',
   'action.copied': 'Copied',
-  'action.removeQuote': 'Remove quote from input',
   'action.removeQuoteNamed': (preview: string) => `Remove quote: ${preview}`,
   'action.clearAll': 'Clear all',
   'popover.ariaLabel': 'Quick Quote actions',
@@ -68,10 +66,8 @@ const EN_MESSAGES = {
 const PL_MESSAGES = {
   'action.quote': 'Cytuj',
   'action.quoteSelection': 'Cytuj zaznaczony tekst',
-  'action.quoteTooltip': 'Wstaw zaznaczony cytat do pola tekstowego',
   'action.copyQuote': 'Kopiuj jako cytat',
   'action.copied': 'Skopiowano',
-  'action.removeQuote': 'Usuń cytat z pola tekstowego',
   'action.removeQuoteNamed': (preview: string) => `Usuń cytat: ${preview}`,
   'action.clearAll': 'Wyczyść wszystko',
   'popover.ariaLabel': 'Akcje Quick Quote',
