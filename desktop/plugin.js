@@ -1,0 +1,1795 @@
+// src/plugin.tsx
+import {
+  COMPOSER_AREAS,
+  icons as icons3,
+  KEYBINDS_AREA,
+  PALETTE_AREA
+} from "@hermes/plugin-sdk";
+
+// src/actions.ts
+import { haptic, host as host3, writeClipboardText } from "@hermes/plugin-sdk";
+
+// src/composer-bridge.ts
+import { host } from "@hermes/plugin-sdk";
+
+// src/format.ts
+var DEFAULT_MAX_QUOTE_CHARS = 4e3;
+var PREVIEW_MAX_CHARS = 110;
+function safeTruncate(input, maxChars) {
+  if (maxChars <= 0 || input.length <= maxChars) {
+    return { text: input, truncated: false };
+  }
+  let cut = Math.max(1, maxChars - 1);
+  const lastCode = input.charCodeAt(cut - 1);
+  if (lastCode >= 55296 && lastCode <= 56319) {
+    cut -= 1;
+  }
+  const head = input.slice(0, cut).trimEnd();
+  return {
+    text: `${head}\u2026`,
+    truncated: true
+  };
+}
+function normalizeQuotedText(raw, maxChars = DEFAULT_MAX_QUOTE_CHARS, preserveTrailingWhitespace = false) {
+  const unified = raw.replace(/\r\n?/g, "\n");
+  const rawLines = unified.split("\n");
+  let start = 0;
+  while (start < rawLines.length && (rawLines[start] ?? "").trim() === "") {
+    start += 1;
+  }
+  let end = rawLines.length - 1;
+  while (end >= start && (rawLines[end] ?? "").trim() === "") {
+    end -= 1;
+  }
+  if (start > end) {
+    return { text: "", truncated: false };
+  }
+  const sliced = rawLines.slice(start, end + 1);
+  let sharedPrefix = null;
+  for (const line of sliced) {
+    if (line.trim().length === 0) continue;
+    const match = line.match(/^[ \t]*/);
+    const prefix = match ? match[0] : "";
+    if (sharedPrefix === null) {
+      sharedPrefix = prefix;
+    } else {
+      let i = 0;
+      const limit = Math.min(sharedPrefix.length, prefix.length);
+      while (i < limit && sharedPrefix[i] === prefix[i]) {
+        i += 1;
+      }
+      sharedPrefix = sharedPrefix.slice(0, i);
+    }
+    if (sharedPrefix.length === 0) break;
+  }
+  const prefixLen = sharedPrefix?.length ?? 0;
+  const dedented = prefixLen > 0 ? sliced.map((line) => line.trim().length === 0 ? "" : line.slice(prefixLen)) : sliced;
+  const cleaned = dedented.map((line) => preserveTrailingWhitespace ? line : line.replace(/[ \t]+$/g, "")).join("\n");
+  return safeTruncate(cleaned, maxChars);
+}
+function safeFenceFor(code) {
+  const runs = code.match(/`+/g);
+  let longest = 2;
+  if (runs) {
+    for (const run of runs) {
+      if (run.length > longest) longest = run.length;
+    }
+  }
+  return "`".repeat(longest + 1);
+}
+function sanitizeLanguage(lang) {
+  if (!lang) return "";
+  return lang.replace(/[^a-zA-Z0-9_+#.-]/g, "").slice(0, 32);
+}
+function prefixBlockquote(body) {
+  return body.split("\n").map((line) => line.length === 0 ? ">" : `> ${line}`).join("\n");
+}
+function formatQuoteBlock(raw, opts) {
+  const { text } = normalizeQuotedText(raw, opts.maxChars ?? DEFAULT_MAX_QUOTE_CHARS, Boolean(opts.isCode));
+  if (!text) return "";
+  const shouldFence = Boolean(opts.isCode && (opts.wrapCodeBlocks ?? true));
+  const lang = shouldFence ? sanitizeLanguage(opts.codeLanguage) : "";
+  const fence = shouldFence ? safeFenceFor(text) : "";
+  const payload = shouldFence ? `${fence}${lang}
+${text}
+${fence}` : text;
+  switch (opts.style) {
+    case "xml": {
+      const safeBody = payload.replace(/<\/quote>/gi, "&lt;/quote&gt;");
+      return `<quote>
+${safeBody}
+</quote>`;
+    }
+    case "labeled": {
+      return `> Quote:
+${prefixBlockquote(payload)}`;
+    }
+    case "markdown":
+    default: {
+      return prefixBlockquote(payload);
+    }
+  }
+}
+function hasComposerChipToken(text) {
+  return /(?:^|\s)@[\w./:-]+/.test(text) || /(?:^|\n)\/[a-zA-Z][\w-]*/.test(text);
+}
+function composeDraftWithQuote(existingDraft, quoteBlock) {
+  const block = quoteBlock.trim();
+  if (!block) return existingDraft;
+  if (existingDraft.trim().length === 0) {
+    return `${block}
+
+`;
+  }
+  const trimmedEnd = existingDraft.replace(/[ \t]+$/g, "");
+  const sep = trimmedEnd.endsWith("\n\n") ? "" : trimmedEnd.endsWith("\n") ? "\n" : "\n\n";
+  return `${trimmedEnd}${sep}${block}
+
+`;
+}
+function findExactBlockOccurrences(draft, quoteBlock) {
+  const block = quoteBlock.trim();
+  if (!block || !draft) return [];
+  const hits = [];
+  let from = 0;
+  while (from <= draft.length - block.length) {
+    const idx = draft.indexOf(block, from);
+    if (idx === -1) break;
+    const end = idx + block.length;
+    const beforeOk = idx === 0 || draft[idx - 1] === "\n";
+    const afterOk = end === draft.length || draft[end] === "\n";
+    if (beforeOk && afterOk) {
+      hits.push(idx);
+      from = end;
+    } else {
+      from = idx + 1;
+    }
+  }
+  return hits;
+}
+function removeQuoteFromDraft(draft, quoteBlock, occurrenceIndex) {
+  const block = quoteBlock.trim();
+  if (!block || !draft) {
+    return { nextDraft: draft, removed: false };
+  }
+  const hits = findExactBlockOccurrences(draft, block);
+  if (hits.length === 0) {
+    return { nextDraft: draft, removed: false };
+  }
+  const targetIdx = typeof occurrenceIndex === "number" ? occurrenceIndex >= 0 && occurrenceIndex < hits.length ? hits[occurrenceIndex] : void 0 : hits[hits.length - 1];
+  if (targetIdx === void 0) {
+    return { nextDraft: draft, removed: false };
+  }
+  const before = draft.slice(0, targetIdx);
+  const after = draft.slice(targetIdx + block.length);
+  const beforeClean = before.replace(/\n{1,2}$/, "");
+  const afterClean = after.replace(/^\n{1,2}/, "");
+  let combined;
+  if (!beforeClean && !afterClean) {
+    combined = "";
+  } else if (!beforeClean) {
+    combined = afterClean;
+  } else if (!afterClean) {
+    const looksLikeQuote = beforeClean.trimStart().startsWith(">") || beforeClean.trimEnd().endsWith("</quote>");
+    combined = looksLikeQuote ? `${beforeClean}
+
+` : beforeClean;
+  } else {
+    combined = `${beforeClean}
+
+${afterClean}`;
+  }
+  return { nextDraft: combined, removed: true };
+}
+function createQuotePreview(raw, maxChars = PREVIEW_MAX_CHARS) {
+  const { text } = normalizeQuotedText(raw);
+  if (!text) {
+    return { singleLine: "", lineCount: 0, charCount: 0, truncated: false };
+  }
+  const lineCount = text.split("\n").length;
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  const truncated = safeTruncate(collapsed, maxChars);
+  return {
+    singleLine: truncated.text,
+    lineCount,
+    charCount: text.length,
+    truncated: truncated.truncated
+  };
+}
+
+// src/composer-bridge.ts
+var sessionQueues = /* @__PURE__ */ new Map();
+function enqueueComposerOp(queueKey, task) {
+  const prev = sessionQueues.get(queueKey) ?? Promise.resolve();
+  let resultPromise;
+  const next = prev.catch(() => {
+  }).then(task);
+  resultPromise = next;
+  const cleanup = next.then(
+    () => void 0,
+    () => void 0
+  ).finally(() => {
+    if (sessionQueues.get(queueKey) === cleanup) {
+      sessionQueues.delete(queueKey);
+    }
+  });
+  sessionQueues.set(queueKey, cleanup);
+  return resultPromise;
+}
+async function insertQuoteIntoComposer(composerAddress, formattedBlock) {
+  const composer = host.composer;
+  const trimmedBlock = formattedBlock.trim();
+  if (!composer || !trimmedBlock) {
+    return { ok: false, method: "none" };
+  }
+  const targetAddress = composerAddress ?? null;
+  if (typeof composer.insertText === "function") {
+    try {
+      const inserted = await composer.insertText(targetAddress, trimmedBlock, { mode: "block" });
+      if (inserted) {
+        if (typeof composer.getDraft === "function" && typeof composer.setDraft === "function") {
+          try {
+            const live = await composer.getDraft(targetAddress);
+            if (live !== null && live.endsWith(trimmedBlock) && !hasComposerChipToken(live)) {
+              await composer.setDraft(targetAddress, `${live}
+
+`);
+            }
+          } catch {
+          }
+        }
+        composer.focus?.(targetAddress);
+        return { ok: true, method: "insertText" };
+      }
+    } catch {
+    }
+  }
+  if (typeof composer.getDraft === "function" && typeof composer.setDraft === "function") {
+    try {
+      const current = await composer.getDraft(targetAddress);
+      if (current !== null) {
+        const nextDraft = composeDraftWithQuote(current, trimmedBlock);
+        const wrote = await composer.setDraft(targetAddress, nextDraft);
+        if (wrote) {
+          composer.focus?.(targetAddress);
+          return { ok: true, method: "setDraft" };
+        }
+      }
+    } catch {
+      return { ok: false, method: "none" };
+    }
+  }
+  return { ok: false, method: "none" };
+}
+async function removeQuoteFromComposer(composerAddress, formattedBlock, occurrenceIndex) {
+  const composer = host.composer;
+  if (!composer || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
+    return "failed";
+  }
+  const targetAddress = composerAddress ?? null;
+  try {
+    const current = await composer.getDraft(targetAddress);
+    if (current === null) return "failed";
+    const { nextDraft, removed } = removeQuoteFromDraft(current, formattedBlock, occurrenceIndex);
+    if (!removed) return "not_found";
+    const ok = await composer.setDraft(targetAddress, nextDraft);
+    if (!ok) return "failed";
+    composer.focus?.(targetAddress);
+    return "removed";
+  } catch {
+    return "failed";
+  }
+}
+async function clearQuotesFromComposer(composerAddress, formattedBlocks) {
+  const composer = host.composer;
+  if (!composer || formattedBlocks.length === 0 || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
+    return "failed";
+  }
+  const targetAddress = composerAddress ?? null;
+  try {
+    const current = await composer.getDraft(targetAddress);
+    if (current === null) return "failed";
+    let working = current;
+    let anyRemoved = false;
+    for (let i = formattedBlocks.length - 1; i >= 0; i -= 1) {
+      const block = formattedBlocks[i];
+      if (!block) continue;
+      const res = removeQuoteFromDraft(working, block);
+      if (res.removed) {
+        working = res.nextDraft;
+        anyRemoved = true;
+      }
+    }
+    if (!anyRemoved) return "not_found";
+    const ok = await composer.setDraft(targetAddress, working);
+    if (!ok) return "failed";
+    composer.focus?.(targetAddress);
+    return "removed";
+  } catch {
+    return "failed";
+  }
+}
+
+// src/selection.ts
+var POPOVER_CLEARANCE_TOP_PX = 64;
+var MIN_SELECTION_CHARS = 1;
+var CLIP_OVERFLOW_RE = /auto|scroll|hidden|clip/;
+function asElement(node) {
+  if (!node) return null;
+  if (node.nodeType === 1) return node;
+  return node.parentElement;
+}
+function isEditableElement(el) {
+  if (!el) return false;
+  if (el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]')) {
+    return true;
+  }
+  return false;
+}
+function isInsideQuickQuoteUi(el) {
+  return Boolean(el?.closest("[data-quickquote-ui]"));
+}
+function findMessageRoot(el, scope) {
+  if (!el) return null;
+  const selector = scope === "all" ? '[data-role="assistant"], [data-role="user"]' : '[data-role="assistant"]';
+  const root = el.closest(selector);
+  if (!root) return null;
+  const roleAttr = root.getAttribute("data-role");
+  if (roleAttr !== "assistant" && roleAttr !== "user") return null;
+  return { root, role: roleAttr };
+}
+function resolveEffectiveEndElement(range) {
+  if (range.endOffset > 0) {
+    if (range.endContainer.nodeType === 1) {
+      const child = range.endContainer.childNodes[range.endOffset - 1] ?? range.endContainer;
+      return asElement(child);
+    }
+    return asElement(range.endContainer);
+  }
+  let cursor = range.endContainer;
+  while (cursor && cursor !== range.commonAncestorContainer) {
+    if (cursor.previousSibling) {
+      let leaf = cursor.previousSibling;
+      while (leaf.lastChild) {
+        leaf = leaf.lastChild;
+      }
+      if (leaf === range.startContainer || range.intersectsNode(leaf)) {
+        return asElement(leaf);
+      }
+      return asElement(leaf);
+    }
+    cursor = cursor.parentNode;
+  }
+  return asElement(range.endContainer);
+}
+function resolveEffectiveStartElement(range) {
+  if (range.startContainer.nodeType === 1 && range.startOffset < range.startContainer.childNodes.length) {
+    return asElement(range.startContainer.childNodes[range.startOffset] ?? range.startContainer);
+  }
+  return asElement(range.startContainer);
+}
+function resolveSessionTargetFromElement(el) {
+  const surface = el?.closest("[data-chat-surface]");
+  if (!surface) {
+    return { sessionTarget: null, composerTarget: null };
+  }
+  const rawTarget = surface.getAttribute("data-composer-target");
+  if (!rawTarget) {
+    return { sessionTarget: null, composerTarget: null };
+  }
+  if (rawTarget.startsWith("tile:")) {
+    const id = rawTarget.slice("tile:".length).trim();
+    return { sessionTarget: id || null, composerTarget: rawTarget };
+  }
+  return { sessionTarget: null, composerTarget: rawTarget };
+}
+function detectCodeContext(range) {
+  const startEl = resolveEffectiveStartElement(range);
+  const endEl = resolveEffectiveEndElement(range);
+  const startPre = startEl?.closest("pre") ?? null;
+  const endPre = endEl?.closest("pre") ?? null;
+  if (!startPre || startPre !== endPre) {
+    return { isCode: false, codeLanguage: null };
+  }
+  const codeEl = startEl?.closest("code") ?? startPre.querySelector("code");
+  const candidates = [codeEl, startPre, startPre.parentElement];
+  for (const node of candidates) {
+    if (!node) continue;
+    const dataLang = node.getAttribute("data-language") || node.getAttribute("data-lang");
+    if (dataLang && dataLang.trim()) {
+      return { isCode: true, codeLanguage: dataLang.trim().toLowerCase() };
+    }
+    const cls = node.getAttribute("class") ?? "";
+    const match = cls.match(/\blanguage-([a-zA-Z0-9_+#.-]+)/);
+    if (match?.[1]) {
+      return { isCode: true, codeLanguage: match[1].toLowerCase() };
+    }
+  }
+  return { isCode: true, codeLanguage: null };
+}
+function computeVisibleClipBounds(el, viewport) {
+  let left = 0;
+  let top = 0;
+  let right = viewport.width;
+  let bottom = viewport.height;
+  if (!el || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+    return { left, top, right, bottom };
+  }
+  let cur = el.parentElement;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const style = window.getComputedStyle(cur);
+    const clipsX = CLIP_OVERFLOW_RE.test(style.overflowX || style.overflow || "");
+    const clipsY = CLIP_OVERFLOW_RE.test(style.overflowY || style.overflow || "");
+    if (clipsX || clipsY) {
+      const rect = cur.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        if (clipsX) {
+          left = Math.max(left, rect.left);
+          right = Math.min(right, rect.right);
+        }
+        if (clipsY) {
+          top = Math.max(top, rect.top);
+          bottom = Math.min(bottom, rect.bottom);
+        }
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return { left, top, right, bottom };
+}
+function computeAnchorRect(range, viewport, clipElement) {
+  const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0);
+  const primary = rects[0] ?? range.getBoundingClientRect();
+  if (!primary || primary.width === 0 && primary.height === 0) {
+    return null;
+  }
+  const clip = computeVisibleClipBounds(clipElement ?? asElement(range.startContainer), viewport);
+  if (clip.right <= clip.left || clip.bottom <= clip.top) {
+    return null;
+  }
+  const visibleRect = rects.find(
+    (r) => r.bottom > clip.top + 1 && r.top < clip.bottom - 1 && r.right > clip.left + 1 && r.left < clip.right - 1
+  );
+  if (!visibleRect) {
+    if (rects.length > 0) return null;
+    const bounds = range.getBoundingClientRect();
+    if (bounds.bottom <= clip.top + 1 || bounds.top >= clip.bottom - 1 || bounds.right <= clip.left + 1 || bounds.left >= clip.right - 1) {
+      return null;
+    }
+  }
+  const target = visibleRect ?? primary;
+  const clampedLeft = Math.max(clip.left + 8, Math.min(clip.right - 8, target.left));
+  const clampedRight = Math.max(clampedLeft + 1, Math.min(clip.right - 8, target.right));
+  const clampedTop = Math.max(clip.top + 4, Math.min(clip.bottom - 4, target.top));
+  const clampedBottom = Math.max(clampedTop + 1, Math.min(clip.bottom - 4, target.bottom));
+  const preferredSide = clampedTop < POPOVER_CLEARANCE_TOP_PX ? "bottom" : "top";
+  return {
+    left: Math.round(clampedLeft),
+    top: Math.round(clampedTop),
+    width: Math.round(clampedRight - clampedLeft),
+    height: Math.round(clampedBottom - clampedTop),
+    preferredSide
+  };
+}
+function captureValidSelection(selection, scope, viewport = {
+  width: typeof window !== "undefined" ? window.innerWidth : 1280,
+  height: typeof window !== "undefined" ? window.innerHeight : 800
+}) {
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    return null;
+  }
+  const rawText = selection.toString();
+  if (rawText.trim().length < MIN_SELECTION_CHARS) {
+    return null;
+  }
+  let range;
+  try {
+    range = selection.getRangeAt(0);
+  } catch {
+    return null;
+  }
+  const startEl = resolveEffectiveStartElement(range);
+  const endEl = resolveEffectiveEndElement(range);
+  const commonEl = asElement(range.commonAncestorContainer);
+  if (isEditableElement(startEl) || isEditableElement(endEl) || isEditableElement(commonEl) || isInsideQuickQuoteUi(startEl) || isInsideQuickQuoteUi(endEl)) {
+    return null;
+  }
+  const startMsg = findMessageRoot(startEl, scope);
+  const endMsg = findMessageRoot(endEl, scope);
+  if (!startMsg || !endMsg || startMsg.root !== endMsg.root) {
+    return null;
+  }
+  const startSurface = startMsg.root.closest("[data-chat-surface]");
+  if (!startSurface) {
+    return null;
+  }
+  if (startEl?.closest("button") && endEl?.closest("button") && startEl.closest("button") === endEl.closest("button")) {
+    return null;
+  }
+  const anchor = computeAnchorRect(range, viewport, startMsg.root);
+  if (!anchor) {
+    return null;
+  }
+  const { sessionTarget, composerTarget } = resolveSessionTargetFromElement(startMsg.root);
+  if (!composerTarget) {
+    return null;
+  }
+  const { isCode, codeLanguage } = detectCodeContext(range);
+  const selectionKey = `${composerTarget}|${startMsg.role}|${isCode ? "c" : "p"}|${rawText.length}|${rawText.slice(0, 64)}`;
+  const anchorKey = `${anchor.left}:${anchor.top}:${anchor.width}:${anchor.height}:${anchor.preferredSide}`;
+  return {
+    text: rawText,
+    role: startMsg.role,
+    sessionTarget,
+    composerTarget,
+    isCode,
+    codeLanguage,
+    anchor,
+    selectionKey,
+    anchorKey
+  };
+}
+
+// src/state.ts
+import { atom, host as host2 } from "@hermes/plugin-sdk";
+function surfaceVisible(surface) {
+  try {
+    return surface.isVisible();
+  } catch {
+    return false;
+  }
+}
+var DEFAULT_SETTINGS = {
+  style: "markdown",
+  sources: "assistant",
+  showComposerStrip: true,
+  wrapCodeBlocks: true,
+  maxChars: DEFAULT_MAX_QUOTE_CHARS
+};
+var STORAGE_KEY = "settings.v1";
+var MAX_QUOTES_PER_SESSION = 32;
+var MAX_TRACKED_SESSIONS = 24;
+var LAST_SELECTION_TTL_MS = 15e3;
+var FRESH_SESSION_KEY = "__new__";
+var boundStorage = null;
+var entryCounter = 0;
+var pluginGeneration = 0;
+var lastCapturedSnapshot = null;
+var mountedSurfaces = /* @__PURE__ */ new Map();
+var $settings = atom({ ...DEFAULT_SETTINGS });
+var $activeSelection = atom(null);
+var $quotesBySession = atom({});
+var $popoverHostToken = atom(null);
+function getPluginGeneration() {
+  return pluginGeneration;
+}
+function bumpPluginGeneration() {
+  pluginGeneration += 1;
+  return pluginGeneration;
+}
+function rememberCapturedSelection(selection) {
+  if (selection) {
+    lastCapturedSnapshot = { selection, capturedAt: Date.now() };
+  }
+}
+function clearRememberedSelection() {
+  lastCapturedSnapshot = null;
+}
+function getRecentCapturedSelection(now = Date.now()) {
+  if (!lastCapturedSnapshot) return null;
+  if (now - lastCapturedSnapshot.capturedAt > LAST_SELECTION_TTL_MS) {
+    lastCapturedSnapshot = null;
+    return null;
+  }
+  return lastCapturedSnapshot.selection;
+}
+function reelectPopoverHost() {
+  const activeSel = $activeSelection.get();
+  const surfaces = Array.from(mountedSurfaces.values());
+  if (surfaces.length === 0) {
+    if ($popoverHostToken.get() !== null) {
+      $popoverHostToken.set(null);
+    }
+    return;
+  }
+  const matchingVisible = activeSel?.composerTarget ? surfaces.find((s) => s.composerTarget === activeSel.composerTarget && surfaceVisible(s)) : void 0;
+  const current = $popoverHostToken.get();
+  const currentSurface = current ? mountedSurfaces.get(current) : void 0;
+  if (matchingVisible) {
+    if (current !== matchingVisible.token) {
+      $popoverHostToken.set(matchingVisible.token);
+    }
+    return;
+  }
+  if (currentSurface && surfaceVisible(currentSurface)) {
+    return;
+  }
+  const anyVisible = surfaces.find(surfaceVisible);
+  const chosen = anyVisible ?? surfaces[0];
+  if (chosen && chosen.token !== current) {
+    $popoverHostToken.set(chosen.token);
+  }
+}
+function registerComposerSurface(surface) {
+  mountedSurfaces.set(surface.token, surface);
+  reelectPopoverHost();
+}
+function unregisterComposerSurface(token) {
+  mountedSurfaces.delete(token);
+  reelectPopoverHost();
+}
+function ensurePopoverHostForSelection() {
+  reelectPopoverHost();
+}
+function sanitizeSettings(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_SETTINGS };
+  }
+  const obj = raw;
+  const style = obj.style === "markdown" || obj.style === "labeled" || obj.style === "xml" ? obj.style : DEFAULT_SETTINGS.style;
+  const sources = obj.sources === "assistant" || obj.sources === "all" ? obj.sources : DEFAULT_SETTINGS.sources;
+  const showComposerStrip = typeof obj.showComposerStrip === "boolean" ? obj.showComposerStrip : DEFAULT_SETTINGS.showComposerStrip;
+  const wrapCodeBlocks = typeof obj.wrapCodeBlocks === "boolean" ? obj.wrapCodeBlocks : DEFAULT_SETTINGS.wrapCodeBlocks;
+  const maxChars = typeof obj.maxChars === "number" && Number.isFinite(obj.maxChars) && obj.maxChars >= 200 && obj.maxChars <= 2e4 ? Math.round(obj.maxChars) : DEFAULT_SETTINGS.maxChars;
+  return { style, sources, showComposerStrip, wrapCodeBlocks, maxChars };
+}
+function initStorage(storage) {
+  boundStorage = storage;
+  try {
+    const saved = storage.get(STORAGE_KEY, null);
+    $settings.set(sanitizeSettings(saved));
+  } catch {
+    $settings.set({ ...DEFAULT_SETTINGS });
+  }
+}
+function updateSettings(patch) {
+  const next = sanitizeSettings({ ...$settings.get(), ...patch });
+  $settings.set(next);
+  try {
+    boundStorage?.set(STORAGE_KEY, next);
+  } catch {
+  }
+  return next;
+}
+function normalizeSessionKey(sessionId) {
+  const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+  return trimmed.length > 0 && trimmed !== "new" ? trimmed : FRESH_SESSION_KEY;
+}
+function composerAddressFromStripKey(stripKey) {
+  return stripKey === FRESH_SESSION_KEY ? "new" : stripKey;
+}
+function sessionKeyForComposer(info) {
+  return normalizeSessionKey(info.storedSessionId ?? info.sessionId);
+}
+function composerAddressForComposer(info) {
+  const id = info.storedSessionId ?? info.sessionId;
+  return id && id.trim().length > 0 ? id : "new";
+}
+function hasDuplicateMountedSession(id) {
+  let count = 0;
+  for (const surface of mountedSurfaces.values()) {
+    const surfaceId = surface.storedSessionId ?? surface.sessionId;
+    if (surfaceId === id) {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+function resolveDestinationForSelection(selection) {
+  const target = selection.composerTarget;
+  if (selection.sessionTarget) {
+    const id = selection.sessionTarget;
+    return {
+      stripKey: normalizeSessionKey(id),
+      composerAddress: id,
+      ambiguous: hasDuplicateMountedSession(id)
+    };
+  }
+  if (target) {
+    const candidates = Array.from(mountedSurfaces.values()).filter((s) => s.composerTarget === target);
+    const surface = candidates.find(surfaceVisible) ?? candidates[0];
+    if (surface) {
+      const id = surface.storedSessionId ?? surface.sessionId;
+      if (!id) {
+        return {
+          stripKey: FRESH_SESSION_KEY,
+          composerAddress: "new",
+          ambiguous: false
+        };
+      }
+      return {
+        stripKey: normalizeSessionKey(id),
+        composerAddress: id,
+        ambiguous: hasDuplicateMountedSession(id)
+      };
+    }
+  }
+  const focusedStored = host2.state?.focusedStoredSessionId?.get?.() ?? null;
+  if (focusedStored) {
+    return {
+      stripKey: normalizeSessionKey(focusedStored),
+      composerAddress: focusedStored,
+      ambiguous: hasDuplicateMountedSession(focusedStored)
+    };
+  }
+  const focusedRuntime = host2.state?.focusedSessionId?.get?.() ?? null;
+  if (focusedRuntime) {
+    return {
+      stripKey: normalizeSessionKey(focusedRuntime),
+      composerAddress: focusedRuntime,
+      ambiguous: hasDuplicateMountedSession(focusedRuntime)
+    };
+  }
+  const activeRuntime = host2.state?.activeSessionId?.get?.() ?? null;
+  if (activeRuntime) {
+    return {
+      stripKey: normalizeSessionKey(activeRuntime),
+      composerAddress: activeRuntime,
+      ambiguous: hasDuplicateMountedSession(activeRuntime)
+    };
+  }
+  return {
+    stripKey: FRESH_SESSION_KEY,
+    composerAddress: "new",
+    ambiguous: false
+  };
+}
+function resolveFocusedDestination() {
+  const focusedStored = host2.state?.focusedStoredSessionId?.get?.() ?? null;
+  if (focusedStored) {
+    return {
+      stripKey: normalizeSessionKey(focusedStored),
+      composerAddress: focusedStored,
+      ambiguous: hasDuplicateMountedSession(focusedStored)
+    };
+  }
+  const focusedRuntime = host2.state?.focusedSessionId?.get?.() ?? null;
+  if (focusedRuntime) {
+    return {
+      stripKey: normalizeSessionKey(focusedRuntime),
+      composerAddress: focusedRuntime,
+      ambiguous: hasDuplicateMountedSession(focusedRuntime)
+    };
+  }
+  const activeRuntime = host2.state?.activeSessionId?.get?.() ?? null;
+  if (activeRuntime) {
+    return {
+      stripKey: normalizeSessionKey(activeRuntime),
+      composerAddress: activeRuntime,
+      ambiguous: hasDuplicateMountedSession(activeRuntime)
+    };
+  }
+  return {
+    stripKey: FRESH_SESSION_KEY,
+    composerAddress: "new",
+    ambiguous: false
+  };
+}
+function recordQuoteForSession(stripKeyOrSessionId, payload) {
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const preview = createQuotePreview(payload.rawText);
+  entryCounter += 1;
+  const entry = {
+    id: `qq-${Date.now()}-${entryCounter}`,
+    rawText: payload.rawText,
+    formattedBlock: payload.formattedBlock,
+    preview: preview.singleLine,
+    lineCount: preview.lineCount,
+    isCode: payload.isCode,
+    codeLanguage: payload.codeLanguage,
+    createdAt: Date.now()
+  };
+  const currentMap = $quotesBySession.get();
+  const existing = currentMap[key] ?? [];
+  const nextList = [...existing, entry].slice(-MAX_QUOTES_PER_SESSION);
+  const nextMap = { ...currentMap, [key]: nextList };
+  const keys = Object.keys(nextMap);
+  if (keys.length > MAX_TRACKED_SESSIONS) {
+    const oldestKey = keys.find((k) => k !== key);
+    if (oldestKey) {
+      delete nextMap[oldestKey];
+    }
+  }
+  $quotesBySession.set(nextMap);
+  return entry;
+}
+function dropQuoteEntry(stripKeyOrSessionId, entryId) {
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const currentMap = $quotesBySession.get();
+  const list = currentMap[key];
+  if (!list || list.length === 0) return;
+  const filtered = list.filter((item) => item.id !== entryId);
+  const nextMap = { ...currentMap };
+  if (filtered.length === 0) {
+    delete nextMap[key];
+  } else {
+    nextMap[key] = filtered;
+  }
+  $quotesBySession.set(nextMap);
+}
+function clearSessionQuotes(stripKeyOrSessionId) {
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const currentMap = $quotesBySession.get();
+  if (!(key in currentMap)) return;
+  const nextMap = { ...currentMap };
+  delete nextMap[key];
+  $quotesBySession.set(nextMap);
+}
+function pruneQuotesNotInDraft(stripKeyOrSessionId, liveDraft) {
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const currentMap = $quotesBySession.get();
+  const list = currentMap[key];
+  if (!list || list.length === 0) return;
+  if (liveDraft.trim().length === 0) {
+    clearSessionQuotes(key);
+    return;
+  }
+  const availableByBlock = /* @__PURE__ */ new Map();
+  const remaining = [];
+  for (const item of list) {
+    const block = item.formattedBlock.trim();
+    let avail = availableByBlock.get(block);
+    if (avail === void 0) {
+      avail = findExactBlockOccurrences(liveDraft, block).length;
+    }
+    if (avail > 0) {
+      remaining.push(item);
+      availableByBlock.set(block, avail - 1);
+    }
+  }
+  if (remaining.length === list.length) return;
+  const nextMap = { ...currentMap };
+  if (remaining.length === 0) {
+    delete nextMap[key];
+  } else {
+    nextMap[key] = remaining;
+  }
+  $quotesBySession.set(nextMap);
+}
+function resetAllState() {
+  bumpPluginGeneration();
+  boundStorage = null;
+  lastCapturedSnapshot = null;
+  mountedSurfaces.clear();
+  $activeSelection.set(null);
+  $quotesBySession.set({});
+  $popoverHostToken.set(null);
+  $settings.set({ ...DEFAULT_SETTINGS });
+}
+
+// src/actions.ts
+function resolveActionSelection(explicit) {
+  if (explicit) return explicit;
+  const active = $activeSelection.get();
+  if (active) return active;
+  if (typeof window !== "undefined") {
+    const live = captureValidSelection(window.getSelection(), $settings.get().sources);
+    if (live) return live;
+  }
+  return getRecentCapturedSelection();
+}
+async function quoteSelection(explicit) {
+  const gen = getPluginGeneration();
+  const settings = $settings.get();
+  const selection = resolveActionSelection(explicit);
+  if (!selection) {
+    return false;
+  }
+  const formattedBlock = formatQuoteBlock(selection.text, {
+    style: settings.style,
+    isCode: selection.isCode,
+    codeLanguage: selection.codeLanguage,
+    wrapCodeBlocks: settings.wrapCodeBlocks,
+    maxChars: settings.maxChars
+  });
+  if (!formattedBlock) {
+    return false;
+  }
+  const dest = resolveDestinationForSelection(selection);
+  if (dest.ambiguous) {
+    return false;
+  }
+  return enqueueComposerOp(dest.stripKey, async () => {
+    if (gen !== getPluginGeneration()) {
+      return false;
+    }
+    const result = await insertQuoteIntoComposer(dest.composerAddress, formattedBlock);
+    if (!result.ok || gen !== getPluginGeneration()) {
+      return false;
+    }
+    recordQuoteForSession(dest.stripKey, {
+      rawText: selection.text,
+      formattedBlock,
+      isCode: selection.isCode,
+      codeLanguage: selection.codeLanguage
+    });
+    clearRememberedSelection();
+    const currentActive = $activeSelection.get();
+    if (!currentActive || currentActive.selectionKey === selection.selectionKey) {
+      $activeSelection.set(null);
+    }
+    if (typeof window !== "undefined") {
+      try {
+        const liveSel = window.getSelection();
+        if (liveSel && liveSel.toString() === selection.text) {
+          liveSel.removeAllRanges();
+        }
+      } catch {
+      }
+    }
+    try {
+      haptic?.("selection");
+    } catch {
+    }
+    return true;
+  });
+}
+async function copySelectionAsQuote(explicit) {
+  const gen = getPluginGeneration();
+  const settings = $settings.get();
+  const selection = resolveActionSelection(explicit);
+  if (!selection) {
+    return false;
+  }
+  const formattedBlock = formatQuoteBlock(selection.text, {
+    style: settings.style,
+    isCode: selection.isCode,
+    codeLanguage: selection.codeLanguage,
+    wrapCodeBlocks: settings.wrapCodeBlocks,
+    maxChars: settings.maxChars
+  });
+  if (!formattedBlock) {
+    return false;
+  }
+  try {
+    await writeClipboardText(formattedBlock);
+    if (gen !== getPluginGeneration()) {
+      return false;
+    }
+    try {
+      haptic?.("selection");
+    } catch {
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function removeTrackedQuote(stripKeyOrSessionId, entry, composerAddress) {
+  const gen = getPluginGeneration();
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const address = composerAddress ?? composerAddressFromStripKey(key);
+  return enqueueComposerOp(key, async () => {
+    if (gen !== getPluginGeneration()) return false;
+    const list = $quotesBySession.get()[key] ?? [];
+    const entryIndex = list.findIndex((item) => item.id === entry.id);
+    if (entryIndex === -1) return false;
+    let occurrenceIndex = 0;
+    for (let i = 0; i < entryIndex; i += 1) {
+      if (list[i]?.formattedBlock === entry.formattedBlock) {
+        occurrenceIndex += 1;
+      }
+    }
+    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, occurrenceIndex);
+    if (gen !== getPluginGeneration()) return false;
+    if (outcome === "failed") {
+      return false;
+    }
+    dropQuoteEntry(key, entry.id);
+    if (outcome === "removed") {
+      try {
+        haptic?.("tap");
+      } catch {
+      }
+    }
+    return true;
+  });
+}
+async function clearTrackedQuotes(stripKeyOrSessionId, composerAddress) {
+  const gen = getPluginGeneration();
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const address = composerAddress ?? composerAddressFromStripKey(key);
+  return enqueueComposerOp(key, async () => {
+    if (gen !== getPluginGeneration()) return false;
+    const existing = $quotesBySession.get()[key] ?? [];
+    if (existing.length === 0) return false;
+    const outcome = await clearQuotesFromComposer(
+      address,
+      existing.map((entry) => entry.formattedBlock)
+    );
+    if (gen !== getPluginGeneration()) return false;
+    if (outcome === "failed") {
+      return false;
+    }
+    clearSessionQuotes(key);
+    if (outcome === "removed") {
+      try {
+        haptic?.("tap");
+      } catch {
+      }
+    }
+    return true;
+  });
+}
+async function syncSessionQuotesWithDraft(stripKeyOrSessionId, composerAddress) {
+  const gen = getPluginGeneration();
+  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const existing = $quotesBySession.get()[key];
+  if (!existing || existing.length === 0) {
+    return;
+  }
+  const getDraft = host3.composer?.getDraft;
+  if (typeof getDraft !== "function") {
+    return;
+  }
+  const address = composerAddress ?? composerAddressFromStripKey(key);
+  await enqueueComposerOp(key, async () => {
+    if (gen !== getPluginGeneration()) return;
+    const current = $quotesBySession.get()[key];
+    if (!current || current.length === 0) return;
+    try {
+      const draft = await getDraft(address);
+      if (gen !== getPluginGeneration()) return;
+      if (draft === null) {
+        return;
+      }
+      pruneQuotesNotInDraft(key, draft);
+    } catch {
+    }
+  });
+}
+async function syncAllTrackedSessions() {
+  const keys = Object.keys($quotesBySession.get());
+  if (keys.length === 0) return;
+  await Promise.all(keys.map((key) => syncSessionQuotesWithDraft(key, composerAddressFromStripKey(key))));
+}
+
+// src/components/ComposerQuoteStrip.tsx
+import { Button as Button2, cn as cn3, icons as icons2, Tip as Tip2, useComposerSession, useValue as useValue2 } from "@hermes/plugin-sdk";
+import { useEffect as useEffect2, useId, useLayoutEffect as useLayoutEffect2, useRef as useRef2 } from "react";
+
+// src/i18n.ts
+import { usePluginI18n } from "@hermes/plugin-sdk";
+var PLUGIN_ID = "hermes-quickquote";
+var plPlural = typeof Intl !== "undefined" && typeof Intl.PluralRules === "function" ? new Intl.PluralRules("pl") : null;
+function formatPolishCount(n, one, few, many) {
+  const category = plPlural ? plPlural.select(n) : n === 1 ? "one" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "few" : "many";
+  if (category === "one") return `${n} ${one}`;
+  if (category === "few") return `${n} ${few}`;
+  return `${n} ${many}`;
+}
+var EN_MESSAGES = {
+  "action.quote": "Quote",
+  "action.quoteSelection": "Quote selected text",
+  "action.quoteTooltip": "Insert quoted excerpt into composer",
+  "action.copyQuote": "Copy as quote",
+  "action.copied": "Copied",
+  "action.removeQuote": "Remove quote from input",
+  "action.removeQuoteNamed": (preview) => `Remove quote: ${preview}`,
+  "action.clearAll": "Clear all",
+  "popover.ariaLabel": "Quick Quote actions",
+  "strip.quoting": "Quoted excerpts",
+  "strip.count": (n) => n === 1 ? "1 quote" : `${n} quotes`,
+  "strip.lines": (n) => n === 1 ? "1 line" : `${n} lines`,
+  "strip.code": "code",
+  "palette.quoteSelection": "Quick Quote: Quote selected text",
+  "palette.copySelection": "Quick Quote: Copy selected text as quote",
+  "palette.clearQuotes": "Quick Quote: Clear quoted excerpts in composer",
+  "keybind.quoteSelection": "Quote selected text into composer",
+  "settings.title": "Quick Quote",
+  "settings.subtitle": "Select any text in a reply to quote it straight into your composer.",
+  "settings.style.title": "Quote format",
+  "settings.style.description": "How quoted excerpts are formatted when inserted into the composer.",
+  "settings.style.markdown": "Markdown (>)",
+  "settings.style.labeled": "Labeled",
+  "settings.style.xml": "Tagged (<quote>)",
+  "settings.sources.title": "Selectable messages",
+  "settings.sources.description": "Choose whether the Quote popover appears on assistant replies only or on any message in the thread.",
+  "settings.sources.assistant": "Assistant only",
+  "settings.sources.all": "All messages",
+  "settings.strip.label": "Show quote strip above composer",
+  "settings.strip.description": "Display a compact, removable summary bar above the input for quoted excerpts in the current session.",
+  "settings.code.label": "Preserve code block fences",
+  "settings.code.description": "When quoting inside a code block, wrap the excerpt in a fenced code block with its language when available.",
+  "settings.preview.title": "Live preview",
+  "settings.preview.description": "Exact text inserted into the composer with your current settings.",
+  "settings.preview.sampleProse": "Verify the exact failure mode before patching the retry policy.",
+  "settings.shortcut.title": "Default shortcut",
+  "settings.shortcut.description": "Select text in a reply and press your quote shortcut to insert it immediately. Customize it in Settings \u2192 Keyboard Shortcuts."
+};
+var PL_MESSAGES = {
+  "action.quote": "Cytuj",
+  "action.quoteSelection": "Cytuj zaznaczony tekst",
+  "action.quoteTooltip": "Wstaw zaznaczony cytat do pola tekstowego",
+  "action.copyQuote": "Kopiuj jako cytat",
+  "action.copied": "Skopiowano",
+  "action.removeQuote": "Usu\u0144 cytat z pola tekstowego",
+  "action.removeQuoteNamed": (preview) => `Usu\u0144 cytat: ${preview}`,
+  "action.clearAll": "Wyczy\u015B\u0107 wszystko",
+  "popover.ariaLabel": "Akcje Quick Quote",
+  "strip.quoting": "Cytowane fragmenty",
+  "strip.count": (n) => formatPolishCount(n, "cytat", "cytaty", "cytat\xF3w"),
+  "strip.lines": (n) => formatPolishCount(n, "linia", "linie", "linii"),
+  "strip.code": "kod",
+  "palette.quoteSelection": "Quick Quote: Cytuj zaznaczony tekst",
+  "palette.copySelection": "Quick Quote: Kopiuj zaznaczony tekst jako cytat",
+  "palette.clearQuotes": "Quick Quote: Wyczy\u015B\u0107 cytaty w polu tekstowym",
+  "keybind.quoteSelection": "Cytuj zaznaczony tekst do pola tekstowego",
+  "settings.title": "Quick Quote",
+  "settings.subtitle": "Zaznacz dowolny fragment odpowiedzi, aby jednym klikni\u0119ciem wstawi\u0107 go jako cytat do pola tekstowego.",
+  "settings.style.title": "Format cytatu",
+  "settings.style.description": "Spos\xF3b formatowania cytowanego fragmentu wstawianego do pola tekstowego.",
+  "settings.style.markdown": "Markdown (>)",
+  "settings.style.labeled": "Z etykiet\u0105",
+  "settings.style.xml": "Znacznik (<quote>)",
+  "settings.sources.title": "\u0179r\xF3d\u0142a cytowania",
+  "settings.sources.description": "Wybierz, czy dymek Cytuj ma pojawia\u0107 si\u0119 tylko przy odpowiedziach modelu, czy tak\u017Ce przy Twoich wiadomo\u015Bciach.",
+  "settings.sources.assistant": "Tylko model",
+  "settings.sources.all": "Wszystkie",
+  "settings.strip.label": "Poka\u017C pasek cytat\xF3w nad polem tekstowym",
+  "settings.strip.description": "Wy\u015Bwietla kompaktowy pasek podgl\u0105du nad polem wpisywania z mo\u017Cliwo\u015Bci\u0105 usuni\u0119cia pojedynczych cytat\xF3w.",
+  "settings.code.label": "Zachowuj bloki kodu",
+  "settings.code.description": "Podczas cytowania z bloku kodu automatycznie otacza fragment znacznikami ``` i nazw\u0105 j\u0119zyka, je\u015Bli jest znana.",
+  "settings.preview.title": "Podgl\u0105d na \u017Cywo",
+  "settings.preview.description": "Dok\u0142adny tekst, kt\xF3ry trafi do pola tekstowego przy obecnych ustawieniach.",
+  "settings.preview.sampleProse": "Zweryfikuj dok\u0142adny tryb awarii przed zmian\u0105 polityki ponowie\u0144.",
+  "settings.shortcut.title": "Domy\u015Blny skr\xF3t",
+  "settings.shortcut.description": "Zaznacz tekst w odpowiedzi i naci\u015Bnij skr\xF3t cytowania, aby wstawi\u0107 go od razu. Mo\u017Cesz go zmieni\u0107 w Ustawienia \u2192 Skr\xF3ty klawiszowe."
+};
+var LOCALE_BUNDLES = {
+  en: EN_MESSAGES,
+  pl: PL_MESSAGES
+};
+function fallbackTranslate(key, ...args) {
+  const entry = EN_MESSAGES[key];
+  if (typeof entry === "function") {
+    return entry(...args);
+  }
+  return typeof entry === "string" ? entry : key;
+}
+function useQuickQuoteI18n() {
+  if (typeof usePluginI18n === "function") {
+    const t = usePluginI18n(PLUGIN_ID);
+    return (key, ...args) => {
+      const resolved = t(key, ...args);
+      return resolved === key ? fallbackTranslate(key, ...args) : resolved;
+    };
+  }
+  return fallbackTranslate;
+}
+
+// src/components/QuickQuotePopover.tsx
+import { Button, cn as cn2, icons, Kbd, Popover, PopoverContent, PopoverTrigger, Tip, useValue } from "@hermes/plugin-sdk";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+// src/shortcut.ts
+import { formatModifierToken } from "@hermes/plugin-sdk";
+var DEFAULT_QUOTE_COMBO = "alt+q";
+function formatQuoteShortcut() {
+  let alt = "Alt";
+  try {
+    if (typeof formatModifierToken === "function") {
+      alt = formatModifierToken("alt") || "Alt";
+    }
+  } catch {
+  }
+  return alt.length === 1 ? `${alt}Q` : `${alt}+Q`;
+}
+
+// src/components/QuoteMarkIcon.tsx
+import { cn } from "@hermes/plugin-sdk";
+import { jsx, jsxs } from "react/jsx-runtime";
+function QuoteMarkIcon({ className }) {
+  return /* @__PURE__ */ jsxs(
+    "svg",
+    {
+      "aria-hidden": "true",
+      className: cn("size-3.5 shrink-0", className),
+      fill: "none",
+      stroke: "currentColor",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      strokeWidth: 1.85,
+      viewBox: "0 0 24 24",
+      children: [
+        /* @__PURE__ */ jsx("path", { d: "M10 11h-4a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h3a1 1 0 0 1 1 1v6c0 2.667 -1.333 4.333 -4 5" }),
+        /* @__PURE__ */ jsx("path", { d: "M19 11h-4a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h3a1 1 0 0 1 1 1v6c0 2.667 -1.333 4.333 -4 5" })
+      ]
+    }
+  );
+}
+
+// src/components/QuickQuotePopover.tsx
+import { Fragment, jsx as jsx2, jsxs as jsxs2 } from "react/jsx-runtime";
+var COPIED_FEEDBACK_MS = 1200;
+function QuickQuotePopover() {
+  const selection = useValue($activeSelection);
+  const t = useQuickQuoteI18n();
+  const probeRef = useRef(null);
+  const [originOffset, setOriginOffset] = useState({ x: 0, y: 0 });
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef(null);
+  const selectionKey = selection?.selectionKey ?? null;
+  useEffect(() => {
+    setCopied(false);
+    return () => {
+      if (copiedTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, [selectionKey]);
+  useLayoutEffect(() => {
+    const probe = probeRef.current;
+    if (!probe || !selection) return;
+    const rect = probe.getBoundingClientRect();
+    const nextX = Math.round(rect.left);
+    const nextY = Math.round(rect.top);
+    setOriginOffset((prev) => prev.x === nextX && prev.y === nextY ? prev : { x: nextX, y: nextY });
+  }, [selection]);
+  const CopyIcon = icons.Copy;
+  const CheckIcon = icons.Check;
+  const shortcutLabel = formatQuoteShortcut();
+  const handleQuote = () => {
+    void quoteSelection($activeSelection.get());
+  };
+  const handleCopy = () => {
+    void copySelectionAsQuote($activeSelection.get()).then((ok) => {
+      if (!ok || typeof window === "undefined") return;
+      setCopied(true);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copiedTimerRef.current = null;
+      }, COPIED_FEEDBACK_MS);
+    });
+  };
+  const copyLabel = copied ? t("action.copied") : t("action.copyQuote");
+  return /* @__PURE__ */ jsxs2(Fragment, { children: [
+    /* @__PURE__ */ jsx2(
+      "span",
+      {
+        "aria-hidden": "true",
+        "data-quickquote-probe": "",
+        ref: probeRef,
+        style: { position: "fixed", left: 0, top: 0, width: 0, height: 0, pointerEvents: "none", visibility: "hidden" }
+      }
+    ),
+    selection ? /* @__PURE__ */ jsxs2(
+      Popover,
+      {
+        modal: false,
+        onOpenChange: (open) => {
+          if (!open) $activeSelection.set(null);
+        },
+        open: true,
+        children: [
+          /* @__PURE__ */ jsx2(PopoverTrigger, { asChild: true, children: /* @__PURE__ */ jsx2(
+            "span",
+            {
+              "aria-hidden": "true",
+              "data-quickquote-anchor": "",
+              style: {
+                position: "fixed",
+                left: `${selection.anchor.left - originOffset.x}px`,
+                top: `${selection.anchor.top - originOffset.y}px`,
+                width: `${Math.max(1, selection.anchor.width)}px`,
+                height: `${Math.max(1, selection.anchor.height)}px`,
+                pointerEvents: "none",
+                visibility: "hidden"
+              }
+            }
+          ) }),
+          /* @__PURE__ */ jsx2(
+            PopoverContent,
+            {
+              align: "center",
+              "aria-label": t("popover.ariaLabel"),
+              arrowPadding: 14,
+              className: "w-auto min-w-0 rounded-full p-1 shadow-nous motion-reduce:animate-none motion-reduce:transition-none",
+              collisionPadding: 12,
+              "data-quickquote-ui": "popover",
+              onCloseAutoFocus: (event) => event.preventDefault(),
+              onEscapeKeyDown: () => $activeSelection.set(null),
+              onMouseDown: (event) => event.preventDefault(),
+              onOpenAutoFocus: (event) => event.preventDefault(),
+              role: "toolbar",
+              side: selection.anchor.preferredSide,
+              sideOffset: 8,
+              updatePositionStrategy: "always",
+              children: /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-0.5", "data-quickquote-ui": "actions", children: [
+                /* @__PURE__ */ jsx2(Tip, { label: t("action.quoteTooltip"), side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsxs2(
+                  Button,
+                  {
+                    "aria-label": t("action.quoteSelection"),
+                    className: "h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover) active:scale-95",
+                    "data-quickquote-action": "quote",
+                    onClick: handleQuote,
+                    onMouseDown: (event) => event.preventDefault(),
+                    size: "xs",
+                    type: "button",
+                    variant: "ghost",
+                    children: [
+                      /* @__PURE__ */ jsx2(QuoteMarkIcon, { className: "text-(--ui-accent)" }),
+                      /* @__PURE__ */ jsx2("span", { children: t("action.quote") }),
+                      /* @__PURE__ */ jsx2(Kbd, { className: "ml-0.5 opacity-80", size: "sm", children: shortcutLabel })
+                    ]
+                  }
+                ) }),
+                /* @__PURE__ */ jsx2("span", { "aria-hidden": "true", className: "mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)" }),
+                /* @__PURE__ */ jsx2(Tip, { label: copyLabel, side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsx2(
+                  Button,
+                  {
+                    "aria-label": copyLabel,
+                    className: cn2(
+                      "size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground active:scale-95",
+                      copied && "text-(--ui-green)"
+                    ),
+                    "data-quickquote-action": "copy",
+                    onClick: handleCopy,
+                    onMouseDown: (event) => event.preventDefault(),
+                    size: "icon-xs",
+                    type: "button",
+                    variant: "ghost",
+                    children: copied ? /* @__PURE__ */ jsx2(CheckIcon, { className: "size-3.5" }) : /* @__PURE__ */ jsx2(CopyIcon, { className: "size-3.5" })
+                  }
+                ) })
+              ] })
+            }
+          )
+        ]
+      },
+      selection.selectionKey
+    ) : null
+  ] });
+}
+
+// src/components/ComposerQuoteStrip.tsx
+import { Fragment as Fragment2, jsx as jsx3, jsxs as jsxs3 } from "react/jsx-runtime";
+var TIP_PREVIEW_MAX = 280;
+function tipPreview(raw) {
+  const flat = raw.replace(/\s+/g, " ").trim();
+  return flat.length > TIP_PREVIEW_MAX ? `${flat.slice(0, TIP_PREVIEW_MAX - 1)}\u2026` : flat;
+}
+function QuoteStripRow({
+  entry,
+  onRemove,
+  t
+}) {
+  const XIcon = icons2.X;
+  return /* @__PURE__ */ jsxs3("div", { className: "flex min-w-0 items-center gap-1.5 rounded-md py-px", "data-quickquote-ui": "strip-row", children: [
+    /* @__PURE__ */ jsx3("span", { "aria-hidden": "true", className: "w-0.5 shrink-0 self-stretch rounded-full bg-(--ui-accent)" }),
+    entry.isCode ? /* @__PURE__ */ jsx3("span", { className: "inline-flex shrink-0 items-center rounded bg-(--ui-bg-quaternary) px-1 py-px font-mono text-[0.625rem] text-(--ui-text-secondary)", children: entry.codeLanguage || t("strip.code") }) : null,
+    /* @__PURE__ */ jsx3(Tip2, { label: tipPreview(entry.rawText), side: "top", children: /* @__PURE__ */ jsx3("span", { className: "min-w-0 flex-1 truncate text-[0.7rem] text-muted-foreground/88", children: entry.preview }) }),
+    entry.lineCount > 1 ? /* @__PURE__ */ jsx3("span", { className: "shrink-0 font-mono text-[0.625rem] tabular-nums text-(--ui-text-tertiary)", children: t("strip.lines", entry.lineCount) }) : null,
+    /* @__PURE__ */ jsx3(Tip2, { label: t("action.removeQuote"), side: "top", children: /* @__PURE__ */ jsx3(
+      Button2,
+      {
+        "aria-label": t("action.removeQuoteNamed", entry.preview),
+        className: "size-5 shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground",
+        "data-quickquote-action": "remove-quote",
+        onClick: () => onRemove(entry),
+        size: "icon-xs",
+        type: "button",
+        variant: "ghost",
+        children: /* @__PURE__ */ jsx3(XIcon, { className: "size-3" })
+      }
+    ) })
+  ] });
+}
+function isMarkerVisible(el) {
+  if (!el || !el.isConnected) return false;
+  return el.closest("[data-pane-hidden]") === null;
+}
+function ComposerQuoteSurface() {
+  const session = useComposerSession();
+  const settings = useValue2($settings);
+  const quotesBySession = useValue2($quotesBySession);
+  const popoverHostToken = useValue2($popoverHostToken);
+  const t = useQuickQuoteI18n();
+  const instanceToken = useId();
+  const markerRef = useRef2(null);
+  const stripKey = sessionKeyForComposer(session);
+  const composerAddress = composerAddressForComposer(session);
+  useLayoutEffect2(() => {
+    const marker = markerRef.current;
+    const composerTarget = marker?.closest("[data-composer-target]")?.getAttribute("data-composer-target") ?? null;
+    registerComposerSurface({
+      token: instanceToken,
+      composerTarget,
+      sessionId: session.sessionId,
+      storedSessionId: session.storedSessionId,
+      isVisible: () => isMarkerVisible(markerRef.current)
+    });
+    return () => unregisterComposerSurface(instanceToken);
+  }, [instanceToken, session.sessionId, session.storedSessionId]);
+  useEffect2(() => {
+    void syncSessionQuotesWithDraft(stripKey, composerAddress);
+  }, [stripKey, composerAddress]);
+  const entries = quotesBySession[stripKey] ?? [];
+  const showStrip = settings.showComposerStrip && entries.length > 0;
+  return /* @__PURE__ */ jsxs3(Fragment2, { children: [
+    /* @__PURE__ */ jsx3("span", { "data-quickquote-ui": "surface-marker", hidden: true, ref: markerRef }),
+    popoverHostToken === instanceToken ? /* @__PURE__ */ jsx3(QuickQuotePopover, {}) : null,
+    showStrip ? /* @__PURE__ */ jsxs3(
+      "div",
+      {
+        "aria-label": t("strip.quoting"),
+        className: cn3(
+          "mb-1.5 flex w-full min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1",
+          "border border-[color-mix(in_srgb,var(--dt-composer-ring)_32%,transparent)] bg-accent/18"
+        ),
+        "data-quickquote-ui": "composer-strip",
+        role: "region",
+        children: [
+          /* @__PURE__ */ jsxs3("div", { className: "flex min-h-6 items-center justify-between gap-2", children: [
+            /* @__PURE__ */ jsxs3("div", { className: "flex min-w-0 items-center gap-1.5 text-[0.7rem] font-medium text-muted-foreground/88", children: [
+              /* @__PURE__ */ jsx3(QuoteMarkIcon, { className: "size-3 text-(--ui-accent)" }),
+              /* @__PURE__ */ jsx3("span", { className: "truncate", children: t("strip.quoting") }),
+              entries.length > 1 ? /* @__PURE__ */ jsx3("span", { className: "shrink-0 rounded-full bg-(--ui-bg-quaternary) px-1.5 py-px font-mono text-[0.625rem] tabular-nums text-(--ui-text-tertiary)", children: t("strip.count", entries.length) }) : null
+            ] }),
+            entries.length > 1 ? /* @__PURE__ */ jsx3(
+              Button2,
+              {
+                className: "h-6 shrink-0 rounded-md px-2 text-[0.68rem]",
+                "data-quickquote-action": "clear-all",
+                onClick: () => void clearTrackedQuotes(stripKey, composerAddress),
+                size: "micro",
+                type: "button",
+                variant: "text",
+                children: t("action.clearAll")
+              }
+            ) : null
+          ] }),
+          /* @__PURE__ */ jsx3("div", { className: "flex max-h-32 min-w-0 flex-col gap-0.5 overflow-y-auto pb-0.5", children: entries.map((entry) => /* @__PURE__ */ jsx3(
+            QuoteStripRow,
+            {
+              entry,
+              onRemove: (item) => void removeTrackedQuote(stripKey, item, composerAddress),
+              t
+            },
+            entry.id
+          )) })
+        ]
+      }
+    ) : null
+  ] });
+}
+
+// src/components/SettingsPage.tsx
+import { Kbd as Kbd2, ListRow, SegmentedControl, ToggleRow, useValue as useValue3 } from "@hermes/plugin-sdk";
+import { jsx as jsx4, jsxs as jsxs4 } from "react/jsx-runtime";
+var SAMPLE_CODE = "const next = composeDraftWithQuote(draft, block)";
+var PREVIEW_CLASS = "min-w-0 overflow-x-auto whitespace-pre-wrap rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quaternary) p-2.5 font-mono text-xs leading-relaxed text-(--ui-text-secondary)";
+function QuickQuoteSettingsPage() {
+  const settings = useValue3($settings);
+  const t = useQuickQuoteI18n();
+  const styleOptions = [
+    { id: "markdown", label: t("settings.style.markdown") },
+    { id: "labeled", label: t("settings.style.labeled") },
+    { id: "xml", label: t("settings.style.xml") }
+  ];
+  const sourceOptions = [
+    { id: "assistant", label: t("settings.sources.assistant") },
+    { id: "all", label: t("settings.sources.all") }
+  ];
+  const prosePreview = formatQuoteBlock(t("settings.preview.sampleProse"), {
+    style: settings.style,
+    wrapCodeBlocks: settings.wrapCodeBlocks
+  });
+  const codePreview = formatQuoteBlock(SAMPLE_CODE, {
+    style: settings.style,
+    isCode: true,
+    codeLanguage: "ts",
+    wrapCodeBlocks: settings.wrapCodeBlocks
+  });
+  return /* @__PURE__ */ jsxs4("div", { className: "flex flex-col", "data-quickquote-ui": "settings", children: [
+    /* @__PURE__ */ jsx4("p", { className: "pb-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)", children: t("settings.subtitle") }),
+    /* @__PURE__ */ jsx4(
+      ListRow,
+      {
+        action: /* @__PURE__ */ jsx4(
+          SegmentedControl,
+          {
+            onChange: (style) => updateSettings({ style }),
+            options: styleOptions,
+            sizing: "content",
+            value: settings.style
+          }
+        ),
+        description: t("settings.style.description"),
+        title: t("settings.style.title")
+      }
+    ),
+    /* @__PURE__ */ jsx4(
+      ListRow,
+      {
+        action: /* @__PURE__ */ jsx4(
+          SegmentedControl,
+          {
+            onChange: (sources) => updateSettings({ sources }),
+            options: sourceOptions,
+            sizing: "content",
+            value: settings.sources
+          }
+        ),
+        description: t("settings.sources.description"),
+        title: t("settings.sources.title")
+      }
+    ),
+    /* @__PURE__ */ jsx4(
+      ToggleRow,
+      {
+        checked: settings.showComposerStrip,
+        description: t("settings.strip.description"),
+        label: t("settings.strip.label"),
+        onChange: (showComposerStrip) => updateSettings({ showComposerStrip })
+      }
+    ),
+    /* @__PURE__ */ jsx4(
+      ToggleRow,
+      {
+        checked: settings.wrapCodeBlocks,
+        description: t("settings.code.description"),
+        label: t("settings.code.label"),
+        onChange: (wrapCodeBlocks) => updateSettings({ wrapCodeBlocks })
+      }
+    ),
+    /* @__PURE__ */ jsx4(
+      ListRow,
+      {
+        action: /* @__PURE__ */ jsx4(Kbd2, { children: formatQuoteShortcut() }),
+        description: t("settings.shortcut.description"),
+        title: t("settings.shortcut.title")
+      }
+    ),
+    /* @__PURE__ */ jsx4(
+      ListRow,
+      {
+        below: /* @__PURE__ */ jsxs4("div", { className: "mt-2.5 grid gap-2 @2xl:grid-cols-2", children: [
+          /* @__PURE__ */ jsx4("pre", { className: PREVIEW_CLASS, "data-quickquote-preview": "prose", children: prosePreview }),
+          /* @__PURE__ */ jsx4("pre", { className: PREVIEW_CLASS, "data-quickquote-preview": "code", children: codePreview })
+        ] }),
+        description: t("settings.preview.description"),
+        title: t("settings.preview.title"),
+        wide: true
+      }
+    )
+  ] });
+}
+
+// src/plugin.tsx
+import { jsx as jsx5 } from "react/jsx-runtime";
+var KEYBIND_QUOTE_ID = "quickquote.quoteSelection";
+var SELECTION_SETTLE_MS = 45;
+var POINTER_SETTLE_MS = 15;
+var KEYBOARD_SETTLE_MS = 20;
+var DRAFT_SYNC_DEBOUNCE_MS = 160;
+var TURN_START_EVENT = "message.start";
+function registerQuickQuote(ctx) {
+  initStorage(ctx.storage);
+  ctx.i18n?.register(LOCALE_BUNDLES);
+  const translate = (key) => {
+    if (ctx.i18n?.t) {
+      const val = ctx.i18n.t(key);
+      return val === key ? fallbackTranslate(key) : val;
+    }
+    return fallbackTranslate(key);
+  };
+  let pointerDown = false;
+  let cancelSelectionTimer = null;
+  let cancelDraftSyncTimer = null;
+  let rafHandle = null;
+  const clearSelectionTimer = () => {
+    cancelSelectionTimer?.();
+    cancelSelectionTimer = null;
+  };
+  const clearDraftSyncTimer = () => {
+    cancelDraftSyncTimer?.();
+    cancelDraftSyncTimer = null;
+  };
+  const cancelPendingRaf = () => {
+    if (rafHandle !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafHandle);
+    }
+    rafHandle = null;
+  };
+  const refreshSelectionNow = () => {
+    if (typeof window === "undefined") return;
+    const next = captureValidSelection(window.getSelection(), $settings.get().sources);
+    const prev = $activeSelection.get();
+    if (!next) {
+      if (prev !== null) $activeSelection.set(null);
+      return;
+    }
+    rememberCapturedSelection(next);
+    if (prev && prev.selectionKey === next.selectionKey && prev.anchorKey === next.anchorKey) {
+      return;
+    }
+    $activeSelection.set(next);
+    ensurePopoverHostForSelection();
+  };
+  const scheduleSelectionRefresh = (delayMs = SELECTION_SETTLE_MS) => {
+    clearSelectionTimer();
+    cancelSelectionTimer = ctx.setTimeout(() => {
+      cancelSelectionTimer = null;
+      if (!pointerDown) refreshSelectionNow();
+    }, delayMs);
+  };
+  const scheduleDraftSync = () => {
+    clearDraftSyncTimer();
+    cancelDraftSyncTimer = ctx.setTimeout(() => {
+      cancelDraftSyncTimer = null;
+      void syncAllTrackedSessions();
+    }, DRAFT_SYNC_DEBOUNCE_MS);
+  };
+  const scheduleViewportReposition = () => {
+    if (!$activeSelection.get()) return;
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      refreshSelectionNow();
+      return;
+    }
+    if (rafHandle !== null) return;
+    rafHandle = window.requestAnimationFrame(() => {
+      rafHandle = null;
+      refreshSelectionNow();
+    });
+  };
+  const clearFocusedQuotes = () => {
+    const dest = resolveFocusedDestination();
+    if (dest.ambiguous) return;
+    void clearTrackedQuotes(dest.stripKey, dest.composerAddress);
+  };
+  ctx.registerMany([
+    {
+      id: "composer-top",
+      area: COMPOSER_AREAS.top,
+      order: 15,
+      render: () => /* @__PURE__ */ jsx5(ComposerQuoteSurface, {})
+    },
+    {
+      id: "submit-reconcile",
+      area: COMPOSER_AREAS.middleware,
+      order: 1e3,
+      data: {
+        handler: (draft) => {
+          scheduleDraftSync();
+          return draft;
+        }
+      }
+    }
+  ]);
+  const registerLabels = () => {
+    const disposeMany = ctx.registerMany([
+      {
+        id: "keybind-quote",
+        area: KEYBINDS_AREA,
+        order: 50,
+        data: {
+          id: KEYBIND_QUOTE_ID,
+          category: "composer",
+          defaults: [DEFAULT_QUOTE_COMBO],
+          label: translate("keybind.quoteSelection"),
+          run: () => void quoteSelection()
+        }
+      },
+      {
+        id: "palette-quote",
+        area: PALETTE_AREA,
+        order: 50,
+        data: {
+          id: "quickquote.quoteSelection",
+          action: KEYBIND_QUOTE_ID,
+          icon: icons3.CornerDownLeft,
+          keywords: ["quote", "reply", "selection", "excerpt", "cytuj", "cytat", "zaznaczenie"],
+          label: translate("palette.quoteSelection"),
+          run: () => void quoteSelection()
+        }
+      },
+      {
+        id: "palette-copy",
+        area: PALETTE_AREA,
+        order: 51,
+        data: {
+          id: "quickquote.copySelection",
+          icon: icons3.Copy,
+          keywords: ["quote", "copy", "clipboard", "kopiuj", "cytat", "schowek"],
+          label: translate("palette.copySelection"),
+          run: () => void copySelectionAsQuote()
+        }
+      },
+      {
+        id: "palette-clear",
+        area: PALETTE_AREA,
+        order: 52,
+        data: {
+          id: "quickquote.clearQuotes",
+          icon: icons3.Trash2,
+          keywords: ["quote", "clear", "remove", "wyczysc", "usun", "cytat"],
+          label: translate("palette.clearQuotes"),
+          run: clearFocusedQuotes
+        }
+      }
+    ]);
+    const disposePage = ctx.registerSettingsPage?.({
+      id: "settings",
+      title: translate("settings.title"),
+      icon: "quote",
+      order: 40,
+      render: () => /* @__PURE__ */ jsx5(QuickQuoteSettingsPage, {})
+    }) ?? (() => {
+    });
+    return () => {
+      disposeMany();
+      disposePage();
+    };
+  };
+  let disposeLabels = registerLabels();
+  ctx.i18n?.onLocaleChange?.(() => {
+    disposeLabels();
+    disposeLabels = registerLabels();
+  });
+  if (typeof document !== "undefined" && typeof window !== "undefined") {
+    ctx.addEventListener(document, "pointerdown", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest("[data-quickquote-ui]")) return;
+      pointerDown = true;
+      clearSelectionTimer();
+      clearRememberedSelection();
+      if ($activeSelection.get() !== null) $activeSelection.set(null);
+    });
+    ctx.addEventListener(window, "pointerup", () => {
+      if (!pointerDown) return;
+      pointerDown = false;
+      scheduleSelectionRefresh(POINTER_SETTLE_MS);
+    });
+    ctx.addEventListener(window, "pointercancel", () => {
+      pointerDown = false;
+    });
+    ctx.addEventListener(document, "selectionchange", () => {
+      if (pointerDown) return;
+      scheduleSelectionRefresh(SELECTION_SETTLE_MS);
+    });
+    ctx.addEventListener(document, "keyup", (event) => {
+      const kb = event;
+      if (kb.key === "Escape") {
+        if ($activeSelection.get() !== null) $activeSelection.set(null);
+        return;
+      }
+      if (kb.shiftKey || kb.key.startsWith("Arrow")) {
+        scheduleSelectionRefresh(KEYBOARD_SETTLE_MS);
+      }
+    });
+    ctx.addEventListener(document, "input", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('[contenteditable="true"], textarea')) scheduleDraftSync();
+    });
+    ctx.addEventListener(window, "scroll", scheduleViewportReposition, { capture: true, passive: true });
+    ctx.addEventListener(window, "resize", scheduleViewportReposition, { passive: true });
+    ctx.addEventListener(window, "blur", () => {
+      pointerDown = false;
+    });
+  }
+  ctx.onEvent?.(TURN_START_EVENT, () => scheduleDraftSync());
+  ctx.onDispose(() => {
+    clearSelectionTimer();
+    clearDraftSyncTimer();
+    cancelPendingRaf();
+    resetAllState();
+  });
+}
+var plugin = {
+  id: PLUGIN_ID,
+  name: "Quick Quote",
+  description: "Select any text in a reply to quote it directly into the composer.",
+  defaultEnabled: true,
+  register: registerQuickQuote
+};
+var plugin_default = plugin;
+export {
+  KEYBIND_QUOTE_ID,
+  plugin_default as default
+};

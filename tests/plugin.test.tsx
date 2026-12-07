@@ -1,0 +1,598 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  COMPOSER_AREAS,
+  type ComposerMiddleware,
+  KEYBINDS_AREA,
+  type KeybindContribution,
+  PALETTE_AREA,
+  type PaletteContribution,
+  type PluginContext,
+  type PluginContribution,
+  type PluginSettingsPage
+} from '@hermes/plugin-sdk'
+import plugin from '../src/plugin'
+import { $activeSelection, $popoverHostToken, $quotesBySession, resetAllState } from '../src/state'
+import {
+  __mockComposer,
+  __mockLocale,
+  haptic,
+  MockComposerSessionProvider,
+  registerMockPluginI18n,
+  translateMockPlugin,
+  writeClipboardText
+} from './mocks/hermes-sdk'
+
+function makeRect(left: number, top: number, width: number, height: number): DOMRect {
+  return {
+    left,
+    top,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+    x: left,
+    y: top,
+    toJSON() {
+      return this
+    }
+  } as DOMRect
+}
+
+function createHarness() {
+  const contributions: PluginContribution[] = []
+  const settingsPages: PluginSettingsPage[] = []
+  const disposers: Array<() => void> = []
+  const storageMap = new Map<string, unknown>()
+  const eventListeners = new Map<string, Array<(e: { type?: string; [k: string]: unknown }) => void>>()
+  const localeListeners: Array<() => void> = []
+
+  const ctx: PluginContext = {
+    source: 'plugin:hermes-quickquote',
+    register(c) {
+      contributions.push(c)
+      return () => {
+        const idx = contributions.indexOf(c)
+        if (idx >= 0) contributions.splice(idx, 1)
+      }
+    },
+    registerMany(cs) {
+      cs.forEach((c) => contributions.push(c))
+      return () => {
+        cs.forEach((c) => {
+          const idx = contributions.indexOf(c)
+          if (idx >= 0) contributions.splice(idx, 1)
+        })
+      }
+    },
+    registerSettingsPage(page) {
+      settingsPages.push(page)
+      return () => {
+        const idx = settingsPages.indexOf(page)
+        if (idx >= 0) settingsPages.splice(idx, 1)
+      }
+    },
+    onDispose(fn) {
+      disposers.push(fn)
+    },
+    onEvent(type, listener) {
+      const list = eventListeners.get(type) ?? []
+      list.push(listener)
+      eventListeners.set(type, list)
+      return () => {
+        const idx = list.indexOf(listener)
+        if (idx >= 0) list.splice(idx, 1)
+      }
+    },
+    setTimeout(fn, ms) {
+      const id = window.setTimeout(fn, ms)
+      const off = () => window.clearTimeout(id)
+      disposers.push(off)
+      return off
+    },
+    setInterval(fn, ms) {
+      const id = window.setInterval(fn, ms)
+      const off = () => window.clearInterval(id)
+      disposers.push(off)
+      return off
+    },
+    addEventListener(target, type, listener, options) {
+      target.addEventListener(type, listener, options)
+      const off = () => target.removeEventListener(type, listener, options)
+      disposers.push(off)
+      return off
+    },
+    storage: {
+      get<T>(key: string, fallback: T): T {
+        return storageMap.has(key) ? (storageMap.get(key) as T) : fallback
+      },
+      set(key: string, value: unknown) {
+        storageMap.set(key, value)
+      }
+    },
+    i18n: {
+      register(bundles) {
+        const off = registerMockPluginI18n(plugin.id, bundles)
+        disposers.push(off)
+        return off
+      },
+      t(key, ...args) {
+        return translateMockPlugin(plugin.id, key, ...args)
+      },
+      onLocaleChange(listener) {
+        localeListeners.push(listener)
+        return () => {
+          const idx = localeListeners.indexOf(listener)
+          if (idx >= 0) localeListeners.splice(idx, 1)
+        }
+      }
+    }
+  }
+
+  plugin.register(ctx)
+
+  return {
+    contributions,
+    settingsPages,
+    storageMap,
+    emitGatewayEvent(event: { type: string; [k: string]: unknown }) {
+      ;(eventListeners.get('*') ?? []).forEach((fn) => fn(event))
+      ;(eventListeners.get(event.type) ?? []).forEach((fn) => fn(event))
+    },
+    setLocale(locale: string) {
+      __mockLocale.set(locale)
+      localeListeners.forEach((fn) => fn())
+    },
+    composerTop() {
+      return contributions.find((c) => c.area === COMPOSER_AREAS.top)!
+    },
+    dispose() {
+      disposers.splice(0).forEach((fn) => fn())
+    }
+  }
+}
+
+function selectRange(node: Node, start: number, end: number, rect: DOMRect = makeRect(220, 200, 180, 20)) {
+  const range = document.createRange()
+  range.setStart(node, start)
+  range.setEnd(node, end)
+  range.getClientRects = () => [rect] as unknown as DOMRectList
+  range.getBoundingClientRect = () => rect
+
+  const sel = window.getSelection()!
+  sel.removeAllRanges()
+  sel.addRange(range)
+  return range
+}
+
+async function flushAsync(ms = 60) {
+  await act(async () => {
+    vi.advanceTimersByTime(ms)
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+}
+
+async function selectAndSettle(node: Node, start: number, end: number, rect?: DOMRect) {
+  selectRange(node, start, end, rect)
+  act(() => {
+    document.dispatchEvent(new Event('selectionchange'))
+  })
+  await flushAsync(60)
+}
+
+async function click(el: Element) {
+  await act(async () => {
+    fireEvent.click(el)
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+  })
+}
+
+function MainSurface({
+  h,
+  replyId,
+  text,
+  sessionId = 'sess-main'
+}: {
+  h: ReturnType<typeof createHarness>
+  replyId: string
+  text: string
+  sessionId?: string
+}) {
+  return (
+    <div data-chat-surface="" data-composer-target="main">
+      <div data-role="assistant">
+        <p id={replyId}>{text}</p>
+      </div>
+      <MockComposerSessionProvider value={{ sessionId, storedSessionId: sessionId }}>
+        {h.composerTop().render!()}
+      </MockComposerSessionProvider>
+    </div>
+  )
+}
+
+describe('hermes-quickquote plugin end-to-end', () => {
+  let disposePlugin: (() => void) | null = null
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    __mockComposer.reset()
+    __mockLocale.set('en')
+    writeClipboardText.mockClear()
+    haptic.mockClear()
+    resetAllState()
+  })
+
+  afterEach(() => {
+    cleanup()
+    disposePlugin?.()
+    disposePlugin = null
+    resetAllState()
+    window.getSelection()?.removeAllRanges()
+    vi.useRealTimers()
+  })
+
+  it('registers composer.top, passive middleware, keybind, palette and settings page', () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+
+    expect(h.contributions.some((c) => c.area === COMPOSER_AREAS.top)).toBe(true)
+    const kb = h.contributions.find((c) => c.area === KEYBINDS_AREA)?.data as KeybindContribution
+    expect(kb.id).toBe('quickquote.quoteSelection')
+    expect(kb.category).toBe('composer')
+    expect(kb.defaults).toEqual(['alt+q'])
+
+    const paletteEntries = h.contributions
+      .filter((c) => c.area === PALETTE_AREA)
+      .map((c) => c.data as PaletteContribution)
+    expect(paletteEntries.map((p) => p.id)).toEqual([
+      'quickquote.quoteSelection',
+      'quickquote.copySelection',
+      'quickquote.clearQuotes'
+    ])
+    expect(paletteEntries[0]?.action).toBe('quickquote.quoteSelection')
+
+    expect(h.settingsPages).toHaveLength(1)
+    expect(h.settingsPages[0]?.icon).toBe('quote')
+  })
+
+  it('middleware is a pure pass-through: never edits or cancels a send', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const mw = h.contributions.find((c) => c.area === COMPOSER_AREAS.middleware)?.data as ComposerMiddleware
+    const draft = { text: '> quoted\n\nmy reply', attachments: [] }
+    const out = await mw.handler(draft)
+    expect(out).toBe(draft)
+  })
+
+  it('waits for pointerup while dragging, then reveals popover, inserts quote, shows strip, removes cleanly', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="reply" text="Use deterministic verifiers before merging." />)
+
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(document.querySelector('[data-quickquote-ui="composer-strip"]')).toBeNull()
+
+    const replyEl = document.getElementById('reply')!
+    act(() => {
+      document.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      selectRange(replyEl.firstChild!, 4, 27)
+      document.dispatchEvent(new Event('selectionchange'))
+    })
+    await flushAsync(100)
+    expect(screen.queryByRole('toolbar')).toBeNull()
+
+    act(() => {
+      window.dispatchEvent(new Event('pointerup'))
+    })
+    await flushAsync(30)
+
+    const toolbar = screen.getByRole('toolbar')
+    expect(toolbar.getAttribute('data-mock-position-strategy')).toBe('always')
+    expect(toolbar.getAttribute('aria-label')).toBe('Quick Quote actions')
+    // No native title= tooltips anywhere in plugin UI (DESIGN.md: use Tip).
+    expect(document.querySelector('[data-quickquote-ui] [title]')).toBeNull()
+
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> deterministic verifiers\n\n')
+    expect(screen.queryByRole('toolbar')).toBeNull()
+
+    const strip = document.querySelector('[data-quickquote-ui="composer-strip"]')
+    expect(strip).not.toBeNull()
+    expect(strip?.textContent).toContain('deterministic verifiers')
+
+    await click(screen.getByRole('button', { name: 'Remove quote: deterministic verifiers' }))
+
+    expect(__mockComposer.drafts.get('sess-main')).toBe('')
+    expect(document.querySelector('[data-quickquote-ui="composer-strip"]')).toBeNull()
+  })
+
+  it('dismisses popover on Escape without clearing selection, and quotes via keybind', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const kb = h.contributions.find((c) => c.area === KEYBINDS_AREA)!.data as KeybindContribution
+    render(<MainSurface h={h} replyId="esc-reply" text="Keybind driven quoting works smoothly." />)
+
+    await selectAndSettle(document.getElementById('esc-reply')!.firstChild!, 0, 22)
+    expect(screen.getByRole('toolbar')).toBeTruthy()
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape' }))
+    })
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(window.getSelection()?.toString()).toBe('Keybind driven quoting')
+
+    await act(async () => {
+      kb.run()
+      for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    })
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> Keybind driven quoting\n\n')
+  })
+
+  it('palette quote still works after opening ⌘K collapsed the DOM selection (TTL snapshot)', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const paletteQuote = h.contributions.find(
+      (c) => c.area === PALETTE_AREA && (c.data as PaletteContribution).id === 'quickquote.quoteSelection'
+    )!.data as PaletteContribution
+    render(<MainSurface h={h} replyId="pal" text="Palette quoting keeps context." />)
+
+    await selectAndSettle(document.getElementById('pal')!.firstChild!, 0, 16)
+    // Opening the palette focuses its input: DOM selection collapses and the popover closes.
+    act(() => {
+      window.getSelection()!.removeAllRanges()
+      document.dispatchEvent(new Event('selectionchange'))
+    })
+    await flushAsync(60)
+    expect($activeSelection.get()).toBeNull()
+
+    await act(async () => {
+      paletteQuote.run()
+      for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    })
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> Palette quoting\n\n')
+  })
+
+  it('supports multiple quotes per session and Clear all while preserving user prose', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="multi" text="First critical claim and second subtle point." />)
+
+    const node = document.getElementById('multi')!.firstChild!
+
+    await selectAndSettle(node, 0, 20)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    await selectAndSettle(node, 25, 44)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    expect($quotesBySession.get()['sess-main']).toHaveLength(2)
+    expect(document.querySelector('[data-quickquote-ui="composer-strip"]')?.textContent).toContain('2 quotes')
+
+    __mockComposer.drafts.set('sess-main', `${__mockComposer.drafts.get('sess-main')}Please compare both points.`)
+
+    await click(screen.getByRole('button', { name: 'Clear all' }))
+
+    expect(__mockComposer.drafts.get('sess-main')).toBe('Please compare both points.')
+    expect(document.querySelector('[data-quickquote-ui="composer-strip"]')).toBeNull()
+  })
+
+  it('isolates quote strips per split tile and renders only a single popover', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const top = h.composerTop()
+
+    render(
+      <>
+        <div data-chat-surface="" data-composer-target="tile:sess-A">
+          <div data-role="assistant">
+            <p id="reply-a">Alpha tile answer</p>
+          </div>
+          <div data-testid="composer-a">
+            <MockComposerSessionProvider value={{ sessionId: 'sess-A', storedSessionId: 'sess-A' }}>
+              {top.render!()}
+            </MockComposerSessionProvider>
+          </div>
+        </div>
+        <div data-chat-surface="" data-composer-target="tile:sess-B">
+          <div data-role="assistant">
+            <p id="reply-b">Beta tile answer</p>
+          </div>
+          <div data-testid="composer-b">
+            <MockComposerSessionProvider value={{ sessionId: 'sess-B', storedSessionId: 'sess-B' }}>
+              {top.render!()}
+            </MockComposerSessionProvider>
+          </div>
+        </div>
+      </>
+    )
+
+    await selectAndSettle(document.getElementById('reply-b')!.firstChild!, 0, 9, makeRect(700, 240, 120, 20))
+    expect(screen.getAllByRole('toolbar')).toHaveLength(1)
+    // Host election follows the composer whose thread holds the selection.
+    expect(screen.getByTestId('composer-b').querySelector('[data-quickquote-probe]')).not.toBeNull()
+
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    expect(__mockComposer.drafts.get('sess-B')).toBe('> Beta tile\n\n')
+    expect(__mockComposer.drafts.get('sess-A')).toBeUndefined()
+    expect(screen.getByTestId('composer-a').querySelector('[data-quickquote-ui="composer-strip"]')).toBeNull()
+    expect(screen.getByTestId('composer-b').querySelector('[data-quickquote-ui="composer-strip"]')).not.toBeNull()
+  })
+
+  it('fails closed when the same session is mounted in two composers (ambiguous target)', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const top = h.composerTop()
+
+    render(
+      <>
+        <div data-chat-surface="" data-composer-target="main">
+          <div data-role="assistant">
+            <p id="dup">Duplicated session answer</p>
+          </div>
+          <MockComposerSessionProvider value={{ sessionId: 'sess-X', storedSessionId: 'sess-X' }}>
+            {top.render!()}
+          </MockComposerSessionProvider>
+        </div>
+        <div data-chat-surface="" data-composer-target="tile:sess-X">
+          <MockComposerSessionProvider value={{ sessionId: 'sess-X', storedSessionId: 'sess-X' }}>
+            {top.render!()}
+          </MockComposerSessionProvider>
+        </div>
+      </>
+    )
+
+    await selectAndSettle(document.getElementById('dup')!.firstChild!, 0, 10)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    expect(__mockComposer.insertText).not.toHaveBeenCalled()
+    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
+    expect($quotesBySession.get()['sess-X']).toBeUndefined()
+  })
+
+  it('never elects a hidden keep-alive composer as popover host', () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const top = h.composerTop()
+
+    render(
+      <>
+        <div data-pane-hidden="">
+          <div data-composer-target="tile:hidden" data-testid="hidden-composer">
+            <MockComposerSessionProvider value={{ sessionId: 'sess-H', storedSessionId: 'sess-H' }}>
+              {top.render!()}
+            </MockComposerSessionProvider>
+          </div>
+        </div>
+        <div data-composer-target="main" data-testid="visible-composer">
+          <MockComposerSessionProvider value={{ sessionId: 'sess-V', storedSessionId: 'sess-V' }}>
+            {top.render!()}
+          </MockComposerSessionProvider>
+        </div>
+      </>
+    )
+
+    expect($popoverHostToken.get()).not.toBeNull()
+    expect(screen.getByTestId('visible-composer').querySelector('[data-quickquote-probe]')).not.toBeNull()
+    expect(screen.getByTestId('hidden-composer').querySelector('[data-quickquote-probe]')).toBeNull()
+  })
+
+  it('copies formatted quote via SDK writeClipboardText and supports Settings updates + Polish i18n', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const settingsPage = h.settingsPages[0]!
+
+    act(() => {
+      __mockLocale.set('pl')
+    })
+
+    render(
+      <>
+        <MainSurface h={h} replyId="reply-pl" text="Zaznacz ten konkretny fragment." />
+        <div data-testid="settings">{settingsPage.render()}</div>
+      </>
+    )
+
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Znacznik (<quote>)' }))
+    })
+    expect(h.storageMap.get('settings.v1')).toMatchObject({ style: 'xml' })
+    expect(screen.getByTestId('settings').querySelector('[data-quickquote-preview="prose"]')?.textContent).toContain(
+      '<quote>'
+    )
+
+    await selectAndSettle(document.getElementById('reply-pl')!.firstChild!, 0, 11)
+    expect(screen.getByRole('button', { name: 'Cytuj zaznaczony tekst' })).toBeTruthy()
+
+    await click(screen.getByRole('button', { name: 'Kopiuj jako cytat' }))
+
+    expect(writeClipboardText).toHaveBeenCalledWith('<quote>\nZaznacz ten\n</quote>')
+    expect(screen.getByRole('button', { name: 'Skopiowano' })).toBeTruthy()
+  })
+
+  it('rebuilds palette/keybind/settings labels when the app language changes', () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const labelOf = (id: string) =>
+      (h.contributions.find((c) => c.area === PALETTE_AREA && (c.data as PaletteContribution).id === id)
+        ?.data as PaletteContribution | undefined)?.label
+
+    expect(labelOf('quickquote.quoteSelection')).toBe('Quick Quote: Quote selected text')
+    act(() => h.setLocale('pl'))
+    expect(labelOf('quickquote.quoteSelection')).toBe('Quick Quote: Cytuj zaznaczony tekst')
+    expect(h.contributions.filter((c) => c.area === PALETTE_AREA)).toHaveLength(3)
+    expect(h.contributions.filter((c) => c.area === KEYBINDS_AREA)).toHaveLength(1)
+    expect(h.settingsPages).toHaveLength(1)
+  })
+
+  it('hides the composer strip immediately when toggled off in Settings', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const settingsPage = h.settingsPages[0]!
+
+    render(
+      <>
+        <MainSurface h={h} replyId="toggle-msg" text="Toggleable strip preview." />
+        <div data-testid="settings">{settingsPage.render()}</div>
+      </>
+    )
+
+    await selectAndSettle(document.getElementById('toggle-msg')!.firstChild!, 0, 16)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect(document.querySelector('[data-quickquote-ui="composer-strip"]')).not.toBeNull()
+
+    act(() => {
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Show quote strip above composer' }))
+    })
+    expect(document.querySelector('[data-quickquote-ui="composer-strip"]')).toBeNull()
+  })
+
+  it('prunes tracked quotes after a turn starts (message.start) and the composer was cleared', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="msg-send" text="Ship clean code." />)
+
+    await selectAndSettle(document.getElementById('msg-send')!.firstChild!, 0, 15)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+
+    __mockComposer.drafts.set('sess-main', '')
+    act(() => {
+      h.emitGatewayEvent({ type: 'message.start', session_id: 'sess-main' })
+    })
+    await flushAsync(200)
+
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+  })
+
+  it('keeps tracked quotes the user left intact when other draft text changes', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="keep" text="Keep this exact excerpt." />)
+
+    await selectAndSettle(document.getElementById('keep')!.firstChild!, 0, 9)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    __mockComposer.drafts.set('sess-main', `${__mockComposer.drafts.get('sess-main')}My follow-up`)
+    act(() => {
+      h.emitGatewayEvent({ type: 'message.start', session_id: 'other' })
+    })
+    await flushAsync(200)
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+  })
+
+  it('cleans up all state and listeners on dispose', () => {
+    const h = createHarness()
+    const spy = vi.spyOn(document, 'removeEventListener')
+    h.dispose()
+    disposePlugin = null
+
+    expect(spy).toHaveBeenCalled()
+    expect($activeSelection.get()).toBeNull()
+    expect($quotesBySession.get()).toEqual({})
+    spy.mockRestore()
+  })
+})
