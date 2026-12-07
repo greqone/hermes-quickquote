@@ -655,6 +655,27 @@ describe('hermes-quickquote plugin end-to-end', () => {
     expect(__mockComposer.drafts.get('sess-main')).toBe('> Original, reworded by me\n\n')
   })
 
+  it('removing one of two identical quotes keeps the other tracked and removable', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="twins" text="twin text" />)
+    const node = document.getElementById('twins')!.firstChild!
+
+    await selectAndSettle(node, 0, 4)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    await selectAndSettle(node, 0, 4)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> twin\n\n> twin\n\n')
+
+    const [first] = screen.getAllByRole('button', { name: 'Remove quote: twin' })
+    await click(first!)
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> twin\n\n')
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+
+    await click(screen.getByRole('button', { name: 'Remove quote: twin' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('')
+  })
+
   it('quotes into a popped-out composer (host re-parented to document.body)', async () => {
     const h = createHarness()
     disposePlugin = h.dispose

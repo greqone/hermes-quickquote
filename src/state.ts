@@ -442,7 +442,12 @@ function setSessionEntries(key: string, list: readonly QuotedEntry[]): void {
  * Quotes whose exact text can no longer be located are dropped (never guessed);
  * `claimed` spans are reserved for a quote being added. Returns the survivors.
  */
-function followDraft(key: string, draft: string, claimed: readonly TrackedSpan[] = []): readonly QuotedEntry[] {
+function followDraft(
+  key: string,
+  draft: string,
+  claimed: readonly TrackedSpan[] = [],
+  knownEdit = false
+): readonly QuotedEntry[] {
   const list = $quotesBySession.get()[key] ?? []
   const prev = trackedDrafts.get(key)
   if (list.length === 0 || prev === undefined) {
@@ -454,7 +459,8 @@ function followDraft(key: string, draft: string, claimed: readonly TrackedSpan[]
     prev,
     draft,
     list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-    claimed
+    claimed,
+    knownEdit
   )
   const next: QuotedEntry[] = []
   list.forEach((entry, i) => {
@@ -485,10 +491,11 @@ export function recordQuoteForSession(
   }
 ): QuotedEntry {
   const key = keyOf(stripKeyOrSessionId)
-  // Edits made since the last sync, then the append itself (whose new span is
-  // reserved so no older entry can be re-anchored onto it).
+  // Edits made since the last sync, then the append itself — a known edit at
+  // the end (plus any chip hydration), whose new span is reserved so no older
+  // entry can be re-anchored onto it.
   followDraft(key, payload.before)
-  const existing = followDraft(key, payload.after, [payload.span])
+  const existing = followDraft(key, payload.after, [payload.span], true)
 
   const preview = createQuotePreview(payload.rawText)
   entryCounter += 1
@@ -557,15 +564,22 @@ export function syncTrackedQuotes(stripKeyOrSessionId: string | null, liveDraft:
   return followDraft(key, liveDraft)
 }
 
-/** Remember the draft a successful removal left behind (survivors already re-positioned by the caller). */
+/**
+ * Record a removal the plugin performed: `edited` is the draft it wrote,
+ * `survivors` the remaining entries already shifted into it, `painted` the
+ * host's readback (followed as a known edit, e.g. chip hydration).
+ */
 export function commitTrackedDraft(
   stripKeyOrSessionId: string | null,
-  draft: string,
-  survivors: readonly QuotedEntry[]
+  edited: string,
+  survivors: readonly QuotedEntry[],
+  painted: string
 ): void {
   const key = keyOf(stripKeyOrSessionId)
   setSessionEntries(key, survivors)
-  if (survivors.length > 0) trackedDrafts.set(key, draft)
+  if (survivors.length === 0) return
+  trackedDrafts.set(key, edited)
+  followDraft(key, painted, [], true)
 }
 
 export function resetAllState(): void {

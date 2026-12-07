@@ -8,7 +8,9 @@ import {
   locateAppendedBlock,
   normalizeQuotedText,
   reconcileSpans,
-  removeSpan
+  removeSpan,
+  removeSpanWithEdit,
+  shiftThroughEdit
 } from '../src/format'
 
 describe('normalizeQuotedText', () => {
@@ -156,6 +158,35 @@ describe('position tracking (reconcileSpans)', () => {
     // An entry whose own text vanished must not adopt the newly appended copy.
     expect(reconcileSpans('> alpha\n\nIntro', next, [{ start: 0, block: '> alpha' }], [appended])).toEqual([null])
     expect(reconcileSpans(prev, next, [], [appended])).toEqual([])
+  })
+})
+
+describe('position tracking — ambiguity (adversarial)', () => {
+  it('drops (never mis-assigns) a quote when the user deletes their own identical copy right next to it', () => {
+    // [quote] [user copy] → user deletes their copy. Prefix-first diff says the
+    // second block went, suffix-first says the first: the edit is ambiguous.
+    const prev = '> alpha\n\n> alpha\n\n'
+    const next = '> alpha\n\n'
+    // Ambiguous → the strip entry is dropped and the draft left alone (safe direction).
+    expect(reconcileSpans(prev, next, [{ start: 0, block: '> alpha' }])).toEqual([null])
+  })
+
+  it('never lets a quote survive by adopting the user copy when the quote itself was deleted', () => {
+    // [user copy] [quote] → user deletes the QUOTE (second block).
+    const prev = '> alpha\n\n> alpha\n\n'
+    const next = '> alpha\n\n'
+    const tracked = { start: 9, block: '> alpha' }
+    // The only remaining `> alpha` is the user's; it must not become the tracked quote
+    // unless the alignment is unambiguous — and here it is not.
+    expect(reconcileSpans(prev, next, [tracked])).toEqual([null])
+  })
+
+  it('follows a known edit exactly even with identical neighbours', () => {
+    const prev = '> dup\n\n> dup\n\n'
+    // The plugin itself removed the first `> dup`: callers pass knownEdit and shift directly.
+    const { text, edit } = removeSpanWithEdit(prev, 0, 5)
+    expect(text).toBe('> dup\n\n')
+    expect(shiftThroughEdit([{ start: 7, block: '> dup' }], edit)).toEqual([0])
   })
 })
 

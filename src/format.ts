@@ -192,14 +192,33 @@ export interface DraftEdit {
   readonly newEnd: number
 }
 
-/** Smallest single region that turns `prev` into `next` (common prefix + suffix), or null if equal. */
-export function diffDrafts(prev: string, next: string): DraftEdit | null {
+/**
+ * Smallest single region that turns `prev` into `next`. `suffixFirst` grows
+ * the common suffix before the prefix: when text repeats around the edit both
+ * alignments are equally valid, and callers compare them to detect ambiguity.
+ */
+export function diffDrafts(prev: string, next: string, suffixFirst = false): DraftEdit | null {
   if (prev === next) return null
   const max = Math.min(prev.length, next.length)
-  let p = 0
-  while (p < max && prev.charCodeAt(p) === next.charCodeAt(p)) p += 1
-  let s = 0
-  while (s < max - p && prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)) s += 1
+  const commonPrefix = (limit: number) => {
+    let p = 0
+    while (p < limit && prev.charCodeAt(p) === next.charCodeAt(p)) p += 1
+    return p
+  }
+  const commonSuffix = (limit: number) => {
+    let s = 0
+    while (s < limit && prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)) s += 1
+    return s
+  }
+  let p: number
+  let s: number
+  if (suffixFirst) {
+    s = commonSuffix(max)
+    p = commonPrefix(max - s)
+  } else {
+    p = commonPrefix(max)
+    s = commonSuffix(max - p)
+  }
   return { start: p, oldEnd: prev.length - s, newEnd: next.length - s }
 }
 
@@ -220,75 +239,129 @@ function overlaps(aStart: number, aLen: number, bStart: number, bLen: number): b
   return aStart < bStart + bLen && bStart < aStart + aLen
 }
 
+/** Line-bounded occurrences of `block` in `draft` that do not overlap any `taken` span. */
+function freeOccurrences(draft: string, block: string, taken: readonly TrackedSpan[]): number[] {
+  const hits: number[] = []
+  let from = 0
+  for (;;) {
+    const idx = draft.indexOf(block, from)
+    if (idx === -1) break
+    if (isLineBoundedAt(draft, idx, block) && !taken.some((t) => overlaps(idx, block.length, t.start, t.block.length))) {
+      hits.push(idx)
+    }
+    from = idx + 1
+  }
+  return hits
+}
+
+/** Shift span starts through one known edit; spans the edit touches become null. */
+export function shiftThroughEdit(spans: readonly TrackedSpan[], edit: DraftEdit | null): Array<number | null> {
+  return spans.map((span) => {
+    if (!edit) return span.start
+    if (span.start + span.block.length <= edit.start) return span.start
+    if (span.start >= edit.oldEnd) return span.start + (edit.newEnd - edit.oldEnd)
+    return null
+  })
+}
+
+function mapSpans(
+  prev: string,
+  next: string,
+  spans: readonly TrackedSpan[],
+  claimed: readonly TrackedSpan[],
+  edit: DraftEdit | null
+): Array<number | null> {
+  const result = shiftThroughEdit(spans, edit)
+  if (!edit) return result
+
+  spans.forEach((span, i) => {
+    if (result[i] !== null) return
+    // Re-anchor a cut-through span only if the edit destroyed no free copy of
+    // its text (same count before and after) and exactly one copy sits in the
+    // edited window. Otherwise the quote may be gone and a copy the user typed
+    // could be mistaken for it.
+    const othersPrev = spans.filter((_, j) => j !== i)
+    const othersNext: TrackedSpan[] = [...claimed]
+    result.forEach((start, j) => {
+      if (j !== i && start !== null) othersNext.push({ start, block: spans[j]!.block })
+    })
+    const before = freeOccurrences(prev, span.block, othersPrev).length
+    const after = freeOccurrences(next, span.block, othersNext)
+    if (before !== after.length) return
+    const lo = edit.start - span.block.length
+    const hi = edit.newEnd + span.block.length
+    const inWindow = after.filter((idx) => idx >= lo && idx + span.block.length <= hi)
+    result[i] = inWindow.length === 1 ? inWindow[0]! : null
+  })
+  return result
+}
+
 /**
  * Follow tracked quote spans from one draft snapshot to the next.
  *
- * Spans entirely before / after the edited region keep (or shift) their exact
- * position — so an identical paragraph the user types elsewhere is never
- * mistaken for the quote. A span the edit cut through is re-anchored only when
- * exactly one intact, untracked copy sits in the edited window; otherwise it is
- * reported lost (null). A span whose text or line boundaries changed (the user
- * edited the quote) is lost too. `claimed` spans (e.g. a quote just appended)
- * are never handed to another entry. Never guesses.
+ * Spans outside the edited region keep (or shift) their exact position, so an
+ * identical paragraph the user types elsewhere is never mistaken for the
+ * quote. A span whose text or line boundaries changed (the user edited the
+ * quote) is lost (null). `claimed` spans (a quote just appended) are never
+ * handed to another entry.
+ *
+ * With `knownEdit = false` (edits the plugin did not make) both diff
+ * alignments must agree; when repeated text makes the edit ambiguous the span
+ * is reported lost instead of guessed. Never guesses.
  */
 export function reconcileSpans(
   prev: string,
   next: string,
   spans: readonly TrackedSpan[],
-  claimed: readonly TrackedSpan[] = []
+  claimed: readonly TrackedSpan[] = [],
+  knownEdit = false
 ): Array<number | null> {
-  const edit = diffDrafts(prev, next)
-  const result: Array<number | null> = spans.map((span) => {
-    if (!edit) return span.start
-    const end = span.start + span.block.length
-    if (end <= edit.start) return span.start
-    if (span.start >= edit.oldEnd) return span.start + (edit.newEnd - edit.oldEnd)
-    return null
-  })
-
-  if (edit) {
-    spans.forEach((span, i) => {
-      if (result[i] !== null) return
-      const len = span.block.length
-      const lo = Math.max(0, edit.start - len)
-      const hi = Math.min(next.length, edit.newEnd + len)
-      const candidates: number[] = []
-      let from = lo
-      for (;;) {
-        const idx = next.indexOf(span.block, from)
-        if (idx === -1 || idx + len > hi) break
-        const taken =
-          result.some((other, j) => j !== i && other !== null && overlaps(idx, len, other, spans[j]!.block.length)) ||
-          claimed.some((c) => overlaps(idx, len, c.start, c.block.length))
-        if (!taken && isLineBoundedAt(next, idx, span.block)) candidates.push(idx)
-        from = idx + 1
-      }
-      result[i] = candidates.length === 1 ? candidates[0]! : null
-    })
-  }
-
-  return result.map((start, i) => (start !== null && isLineBoundedAt(next, start, spans[i]!.block) ? start : null))
+  const primary = mapSpans(prev, next, spans, claimed, diffDrafts(prev, next))
+  const agreed = knownEdit
+    ? primary
+    : (() => {
+        const alt = mapSpans(prev, next, spans, claimed, diffDrafts(prev, next, true))
+        return primary.map((start, i) => (start === alt[i] ? start : null))
+      })()
+  return agreed.map((start, i) => (start !== null && isLineBoundedAt(next, start, spans[i]!.block) ? start : null))
 }
 
 /**
  * Delete the quote occupying `[start, start + length)` and tidy the blank lines
- * around it. Only whitespace next to the span is touched; user text is never cut.
+ * around it. Only whitespace next to the span is touched; user text is never
+ * cut. Also returns the exact edit, so other tracked spans can be shifted
+ * through it without re-diffing.
  */
-export function removeSpan(draft: string, start: number, length: number): string {
+export function removeSpanWithEdit(draft: string, start: number, length: number): { text: string; edit: DraftEdit } {
   const before = draft.slice(0, start)
   const after = draft.slice(start + length)
 
   const beforeClean = before.trim() === '' ? '' : before.replace(/\n\s*$/, '')
   const afterClean = after.trim() === '' ? '' : after.replace(/^\s*\n/, '')
 
-  if (!beforeClean) return afterClean
-  if (!afterClean) {
+  let joiner: string
+  if (!beforeClean) {
+    joiner = ''
+  } else if (!afterClean) {
     // Still ending on a quote? Keep the blank line so the caret lands below it.
     const lastLine = beforeClean.slice(beforeClean.lastIndexOf('\n') + 1)
     const endsOnQuote = lastLine.trimStart().startsWith('>') || lastLine.trimEnd().endsWith('</quote>')
-    return endsOnQuote ? `${beforeClean}\n\n` : beforeClean
+    joiner = endsOnQuote ? '\n\n' : ''
+  } else {
+    joiner = '\n\n'
   }
-  return `${beforeClean}\n\n${afterClean}`
+
+  const editStart = beforeClean.length
+  const oldEnd = draft.length - afterClean.length
+  return {
+    text: `${beforeClean}${joiner}${afterClean}`,
+    edit: { start: editStart, oldEnd, newEnd: editStart + joiner.length }
+  }
+}
+
+/** `removeSpanWithEdit` without the edit. */
+export function removeSpan(draft: string, start: number, length: number): string {
+  return removeSpanWithEdit(draft, start, length).text
 }
 
 /** Reference values may come back fenced (`@file:x` → @file:`x`); compare without fences. */

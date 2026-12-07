@@ -128,13 +128,28 @@ function composeDraftParts(existingDraft, quoteBlock) {
 function composeDraftWithQuote(existingDraft, quoteBlock) {
   return composeDraftParts(existingDraft, quoteBlock).draft;
 }
-function diffDrafts(prev, next) {
+function diffDrafts(prev, next, suffixFirst = false) {
   if (prev === next) return null;
   const max = Math.min(prev.length, next.length);
-  let p = 0;
-  while (p < max && prev.charCodeAt(p) === next.charCodeAt(p)) p += 1;
-  let s = 0;
-  while (s < max - p && prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)) s += 1;
+  const commonPrefix = (limit) => {
+    let p2 = 0;
+    while (p2 < limit && prev.charCodeAt(p2) === next.charCodeAt(p2)) p2 += 1;
+    return p2;
+  };
+  const commonSuffix = (limit) => {
+    let s2 = 0;
+    while (s2 < limit && prev.charCodeAt(prev.length - 1 - s2) === next.charCodeAt(next.length - 1 - s2)) s2 += 1;
+    return s2;
+  };
+  let p;
+  let s;
+  if (suffixFirst) {
+    s = commonSuffix(max);
+    p = commonPrefix(max - s);
+  } else {
+    p = commonPrefix(max);
+    s = commonSuffix(max - p);
+  }
   return { start: p, oldEnd: prev.length - s, newEnd: next.length - s };
 }
 function isLineBoundedAt(draft, start, block) {
@@ -145,51 +160,79 @@ function isLineBoundedAt(draft, start, block) {
 function overlaps(aStart, aLen, bStart, bLen) {
   return aStart < bStart + bLen && bStart < aStart + aLen;
 }
-function reconcileSpans(prev, next, spans, claimed = []) {
-  const edit = diffDrafts(prev, next);
-  const result = spans.map((span) => {
+function freeOccurrences(draft, block, taken) {
+  const hits = [];
+  let from = 0;
+  for (; ; ) {
+    const idx = draft.indexOf(block, from);
+    if (idx === -1) break;
+    if (isLineBoundedAt(draft, idx, block) && !taken.some((t) => overlaps(idx, block.length, t.start, t.block.length))) {
+      hits.push(idx);
+    }
+    from = idx + 1;
+  }
+  return hits;
+}
+function shiftThroughEdit(spans, edit) {
+  return spans.map((span) => {
     if (!edit) return span.start;
-    const end = span.start + span.block.length;
-    if (end <= edit.start) return span.start;
+    if (span.start + span.block.length <= edit.start) return span.start;
     if (span.start >= edit.oldEnd) return span.start + (edit.newEnd - edit.oldEnd);
     return null;
   });
-  if (edit) {
-    spans.forEach((span, i) => {
-      if (result[i] !== null) return;
-      const len = span.block.length;
-      const lo = Math.max(0, edit.start - len);
-      const hi = Math.min(next.length, edit.newEnd + len);
-      const candidates = [];
-      let from = lo;
-      for (; ; ) {
-        const idx = next.indexOf(span.block, from);
-        if (idx === -1 || idx + len > hi) break;
-        const taken = result.some((other, j) => j !== i && other !== null && overlaps(idx, len, other, spans[j].block.length)) || claimed.some((c) => overlaps(idx, len, c.start, c.block.length));
-        if (!taken && isLineBoundedAt(next, idx, span.block)) candidates.push(idx);
-        from = idx + 1;
-      }
-      result[i] = candidates.length === 1 ? candidates[0] : null;
-    });
-  }
-  return result.map((start, i) => start !== null && isLineBoundedAt(next, start, spans[i].block) ? start : null);
 }
-function removeSpan(draft, start, length) {
+function mapSpans(prev, next, spans, claimed, edit) {
+  const result = shiftThroughEdit(spans, edit);
+  if (!edit) return result;
+  spans.forEach((span, i) => {
+    if (result[i] !== null) return;
+    const othersPrev = spans.filter((_, j) => j !== i);
+    const othersNext = [...claimed];
+    result.forEach((start, j) => {
+      if (j !== i && start !== null) othersNext.push({ start, block: spans[j].block });
+    });
+    const before = freeOccurrences(prev, span.block, othersPrev).length;
+    const after = freeOccurrences(next, span.block, othersNext);
+    if (before !== after.length) return;
+    const lo = edit.start - span.block.length;
+    const hi = edit.newEnd + span.block.length;
+    const inWindow = after.filter((idx) => idx >= lo && idx + span.block.length <= hi);
+    result[i] = inWindow.length === 1 ? inWindow[0] : null;
+  });
+  return result;
+}
+function reconcileSpans(prev, next, spans, claimed = [], knownEdit = false) {
+  const primary = mapSpans(prev, next, spans, claimed, diffDrafts(prev, next));
+  const agreed = knownEdit ? primary : (() => {
+    const alt = mapSpans(prev, next, spans, claimed, diffDrafts(prev, next, true));
+    return primary.map((start, i) => start === alt[i] ? start : null);
+  })();
+  return agreed.map((start, i) => start !== null && isLineBoundedAt(next, start, spans[i].block) ? start : null);
+}
+function removeSpanWithEdit(draft, start, length) {
   const before = draft.slice(0, start);
   const after = draft.slice(start + length);
   const beforeClean = before.trim() === "" ? "" : before.replace(/\n\s*$/, "");
   const afterClean = after.trim() === "" ? "" : after.replace(/^\s*\n/, "");
-  if (!beforeClean) return afterClean;
-  if (!afterClean) {
+  let joiner;
+  if (!beforeClean) {
+    joiner = "";
+  } else if (!afterClean) {
     const lastLine = beforeClean.slice(beforeClean.lastIndexOf("\n") + 1);
     const endsOnQuote = lastLine.trimStart().startsWith(">") || lastLine.trimEnd().endsWith("</quote>");
-    return endsOnQuote ? `${beforeClean}
-
-` : beforeClean;
+    joiner = endsOnQuote ? "\n\n" : "";
+  } else {
+    joiner = "\n\n";
   }
-  return `${beforeClean}
-
-${afterClean}`;
+  const editStart = beforeClean.length;
+  const oldEnd = draft.length - afterClean.length;
+  return {
+    text: `${beforeClean}${joiner}${afterClean}`,
+    edit: { start: editStart, oldEnd, newEnd: editStart + joiner.length }
+  };
+}
+function removeSpan(draft, start, length) {
+  return removeSpanWithEdit(draft, start, length).text;
 }
 function withoutRefFences(text) {
   return text.replace(/[`"']/g, "");
@@ -755,7 +798,7 @@ function setSessionEntries(key, list) {
   }
   $quotesBySession.set(nextMap);
 }
-function followDraft(key, draft, claimed = []) {
+function followDraft(key, draft, claimed = [], knownEdit = false) {
   const list = $quotesBySession.get()[key] ?? [];
   const prev = trackedDrafts.get(key);
   if (list.length === 0 || prev === void 0) {
@@ -766,7 +809,8 @@ function followDraft(key, draft, claimed = []) {
     prev,
     draft,
     list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-    claimed
+    claimed,
+    knownEdit
   );
   const next = [];
   list.forEach((entry, i) => {
@@ -782,7 +826,7 @@ function followDraft(key, draft, claimed = []) {
 function recordQuoteForSession(stripKeyOrSessionId, payload) {
   const key = keyOf(stripKeyOrSessionId);
   followDraft(key, payload.before);
-  const existing = followDraft(key, payload.after, [payload.span]);
+  const existing = followDraft(key, payload.after, [payload.span], true);
   const preview = createQuotePreview(payload.rawText);
   entryCounter += 1;
   const entry = {
@@ -829,10 +873,12 @@ function syncTrackedQuotes(stripKeyOrSessionId, liveDraft) {
   }
   return followDraft(key, liveDraft);
 }
-function commitTrackedDraft(stripKeyOrSessionId, draft, survivors) {
+function commitTrackedDraft(stripKeyOrSessionId, edited, survivors, painted) {
   const key = keyOf(stripKeyOrSessionId);
   setSessionEntries(key, survivors);
-  if (survivors.length > 0) trackedDrafts.set(key, draft);
+  if (survivors.length === 0) return;
+  trackedDrafts.set(key, edited);
+  followDraft(key, painted, [], true);
 }
 function resetAllState() {
   bumpPluginGeneration();
@@ -980,14 +1026,23 @@ async function removeTrackedQuote(stripKeyOrSessionId, entry, composerAddress) {
     const survivors = syncTrackedQuotes(key, draft);
     const target = survivors.find((item) => item.id === entry.id);
     if (!target) return true;
-    const after = await writeComposerDraft(address, removeSpan(draft, target.start, target.formattedBlock.length));
+    const { text, edit } = removeSpanWithEdit(draft, target.start, target.formattedBlock.length);
+    const after = await writeComposerDraft(address, text);
     if (after === null || gen !== getPluginGeneration()) return false;
+    const rest = survivors.filter((item) => item.id !== entry.id);
+    const shifted = shiftThroughEdit(
+      rest.map((item) => ({ start: item.start, block: item.formattedBlock })),
+      edit
+    );
     commitTrackedDraft(
       key,
-      draft,
-      survivors.filter((item) => item.id !== entry.id)
+      text,
+      rest.flatMap((item, i) => {
+        const start = shifted[i];
+        return start === null || start === void 0 ? [] : [{ ...item, start }];
+      }),
+      after
     );
-    syncTrackedQuotes(key, after);
     focusComposer(address);
     tapHaptic();
     return true;

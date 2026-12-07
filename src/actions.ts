@@ -7,7 +7,7 @@ import {
   readComposerDraft,
   writeComposerDraft
 } from './composer-bridge'
-import { formatQuoteBlock, removeSpan } from './format'
+import { formatQuoteBlock, removeSpan, removeSpanWithEdit, shiftThroughEdit } from './format'
 import { captureValidSelection, type CapturedSelection } from './selection'
 import {
   $activeSelection,
@@ -226,15 +226,26 @@ export async function removeTrackedQuote(
     const target = survivors.find((item) => item.id === entry.id)
     if (!target) return true // Already gone from the draft; the strip just caught up.
 
-    const after = await writeComposerDraft(address, removeSpan(draft, target.start, target.formattedBlock.length))
+    const { text, edit } = removeSpanWithEdit(draft, target.start, target.formattedBlock.length)
+    const after = await writeComposerDraft(address, text)
     if (after === null || gen !== getPluginGeneration()) return false
 
+    // The plugin made this edit, so the other quotes are shifted through it
+    // exactly (no re-diffing: identical neighbouring quotes stay unambiguous).
+    const rest = survivors.filter((item) => item.id !== entry.id)
+    const shifted = shiftThroughEdit(
+      rest.map((item) => ({ start: item.start, block: item.formattedBlock })),
+      edit
+    )
     commitTrackedDraft(
       key,
-      draft,
-      survivors.filter((item) => item.id !== entry.id)
+      text,
+      rest.flatMap((item, i) => {
+        const start = shifted[i]
+        return start === null || start === undefined ? [] : [{ ...item, start }]
+      }),
+      after
     )
-    syncTrackedQuotes(key, after)
     focusComposer(address)
     tapHaptic()
     return true
