@@ -2,6 +2,7 @@
 // HERMES_DESKTOP_DIR overrides the Desktop checkout (default: the local Hermes install).
 import { build } from 'esbuild'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -10,7 +11,9 @@ const REPO = path.resolve(HERE, '..', '..')
 const DESK =
   process.env.HERMES_DESKTOP_DIR ||
   path.join(process.env.LOCALAPPDATA || '', 'hermes', 'hermes-agent', 'apps', 'desktop')
-const OUT = path.join(REPO, '.visual-out')
+// Harness output lives OUTSIDE the plugin tree: `hermes plugins validate` scans every file
+// in the plugin directory, and the harness bundle inlines all of Hermes Desktop.
+const OUT = process.env.QQ_VISUAL_OUT || path.join(os.tmpdir(), 'hermes-quickquote-visual')
 fs.mkdirSync(OUT, { recursive: true })
 
 const res = await build({

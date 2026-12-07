@@ -2,12 +2,11 @@
 // inside real Hermes Desktop components + real compiled dist CSS.
 // Launches its OWN headless browser — never attaches to an operator CDP endpoint.
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const REPO = path.resolve(HERE, '..', '..')
 const DESK =
   process.env.HERMES_DESKTOP_DIR ||
   path.join(process.env.LOCALAPPDATA || '', 'hermes', 'hermes-agent', 'apps', 'desktop')
@@ -27,7 +26,8 @@ function resolvePlaywright() {
 }
 const pw = await import(pathToFileURL(resolvePlaywright()).href)
 const chromium = pw.chromium ?? pw.default?.chromium
-const OUT = path.join(REPO, '.visual-out', 'shots')
+const BUNDLE_DIR = process.env.QQ_VISUAL_OUT || path.join(os.tmpdir(), 'hermes-quickquote-visual')
+const OUT = path.join(BUNDLE_DIR, 'shots')
 fs.mkdirSync(OUT, { recursive: true })
 const stamp = Date.now()
 
@@ -65,7 +65,7 @@ for (const mode of ['dark', 'light']) {
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(`[${mode}] console: ${m.text().slice(0, 300)}`)
   })
-  await page.goto(pathToFileURL(path.join(REPO, '.visual-out', 'index.html')).href)
+  await page.goto(pathToFileURL(path.join(BUNDLE_DIR, 'index.html')).href)
   await page.evaluate(
     ({ mode, vars }) => {
       const r = document.documentElement
