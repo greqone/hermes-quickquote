@@ -15,6 +15,7 @@ import {
   sessionKeyForComposer,
   unregisterComposerSurface
 } from '../state'
+import { composerSurfaceIdOf, composerTargetOf } from '../selection'
 import { QuickQuotePopover } from './QuickQuotePopover'
 import { QuoteMarkIcon } from './QuoteMarkIcon'
 
@@ -73,24 +74,6 @@ function QuoteStripRow({
         <XIcon className="size-3" />
       </Button>
     </div>
-  )
-}
-
-/** Desktop stamps the composer host with its ChatView's surface id, docked or floating. */
-function composerSurfaceIdOf(el: HTMLElement | null): string | null {
-  return (
-    el?.closest('[data-composer-owner]')?.getAttribute('data-composer-owner') ??
-    el?.closest('[data-composer-surface-id]')?.getAttribute('data-composer-surface-id') ??
-    null
-  )
-}
-
-/** `main` / `tile:<id>` of this composer; a floating host carries it as `data-floating-composer-target`. */
-function composerTargetOf(el: HTMLElement | null): string | null {
-  return (
-    el?.closest('[data-floating-composer-target]')?.getAttribute('data-floating-composer-target') ??
-    el?.closest('[data-composer-target]')?.getAttribute('data-composer-target') ??
-    null
   )
 }
 

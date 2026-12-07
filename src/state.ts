@@ -94,12 +94,105 @@ function surfaceIdOf(surface: RegisteredComposerSurface): string | null {
 }
 
 /**
+ * Edit provenance. A snapshot diff cannot tell a quote from identical text
+ * pasted over it, so composer edits are recorded (from keydown / beforeinput /
+ * paste / cut / drop, before the DOM changes) with a monotonic sequence
+ * number, and every tracked draft remembers the sequence it was read at.
+ */
+interface EditHint {
+  readonly seq: number
+  /** Chat surface whose composer was edited (null = unknown → counts for every session). */
+  readonly surfaceId: string | null
+  /** Upper bound of the text the edit replaced (a selection typed / pasted over). */
+  readonly length: number
+  /** Extent unknown (undo / redo / drop / selection across chips). */
+  readonly opaque: boolean
+}
+
+const MAX_EDIT_HINTS = 512
+
+let editSeq = 0
+let editHints: EditHint[] = []
+
+/** Record a composer edit that is about to happen (see `EditHint`). */
+export function noteComposerEdit(hint: { length?: number; opaque?: boolean; surfaceId?: string | null }): void {
+  editSeq += 1
+  editHints.push({
+    seq: editSeq,
+    surfaceId: hint.surfaceId ?? null,
+    length: Math.max(0, hint.length ?? 0),
+    opaque: hint.opaque === true
+  })
+  if (editHints.length > MAX_EDIT_HINTS) {
+    // Losing the oldest hints must never make an edit look harmless: collapse them into one opaque marker.
+    const dropped = editHints.splice(0, editHints.length - MAX_EDIT_HINTS + 1)
+    editHints.unshift({ seq: dropped[dropped.length - 1]!.seq, surfaceId: null, length: 0, opaque: true })
+  }
+}
+
+/** Surface ids of the mounted composers answering for a strip key. */
+function surfaceIdsForKey(key: string): Set<string> {
+  const ids = new Set<string>()
+  for (const surface of mountedSurfaces.values()) {
+    if (sessionKeyForComposer(surface) !== key) continue
+    const id = surfaceIdOf(surface)
+    if (id) ids.add(id)
+  }
+  return ids
+}
+
+/** Sequence of the latest recorded edit; capture it BEFORE reading a draft. */
+export function currentEditSeq(): number {
+  return editSeq
+}
+
+/**
+ * What is known about the edits made in `key`'s composer after a draft read at
+ * `sinceSeq` (only consulted when the draft actually changed):
+ * - no recorded composer edit → the change came from somewhere unobserved
+ *   (Desktop restoring / replacing the draft) → opaque;
+ * - an opaque edit (undo / redo, drop, a selection across lines or chips) → opaque;
+ * - otherwise the total replaced length (0 for typing at a collapsed caret).
+ *   Every replaced (non-identical) selection touches a changed character, so
+ *   it lies within the diff hull ± that total.
+ */
+function editsSince(key: string, sinceSeq: number): { replacedLength: number; opaque: boolean } {
+  // Only edits made in this session's composer can explain its draft change.
+  const own = surfaceIdsForKey(key)
+  const applicable = editHints.filter((h) => h.seq > sinceSeq && (h.surfaceId === null || own.has(h.surfaceId)))
+  const opaque = applicable.length === 0 || applicable.some((h) => h.opaque)
+  return { replacedLength: opaque ? 0 : applicable.reduce((sum, h) => sum + h.length, 0), opaque }
+}
+
+/** Forget hints no tracked draft can still need. */
+function pruneEditHints(): void {
+  if (trackedSeqs.size === 0) {
+    editHints = []
+    return
+  }
+  const oldest = Math.min(...trackedSeqs.values())
+  editHints = editHints.filter((h) => h.seq > oldest)
+}
+
+/**
  * The draft each tracked session had when its quote positions were last
  * reconciled. Every later read is diffed against it, so a quote is followed by
  * position rather than re-found by text (identical text the user types is
  * never mistaken for it).
  */
 const trackedDrafts = new Map<string, string>()
+/** `currentEditSeq()` at the moment each tracked draft was read. */
+const trackedSeqs = new Map<string, number>()
+
+function setTrackedDraft(key: string, draft: string, seq: number): void {
+  trackedDrafts.set(key, draft)
+  trackedSeqs.set(key, seq)
+}
+
+function forgetTrackedDraft(key: string): void {
+  trackedDrafts.delete(key)
+  trackedSeqs.delete(key)
+}
 
 export const $settings = atom<QuickQuoteSettings>({ ...DEFAULT_SETTINGS })
 export const $activeSelection = atom<CapturedSelection | null>(null)
@@ -430,7 +523,7 @@ function setSessionEntries(key: string, list: readonly QuotedEntry[]): void {
   const nextMap: Record<string, readonly QuotedEntry[]> = { ...currentMap }
   if (list.length === 0) {
     delete nextMap[key]
-    trackedDrafts.delete(key)
+    forgetTrackedDraft(key)
   } else {
     nextMap[key] = list
   }
@@ -445,22 +538,26 @@ function setSessionEntries(key: string, list: readonly QuotedEntry[]): void {
 function followDraft(
   key: string,
   draft: string,
-  claimed: readonly TrackedSpan[] = [],
-  knownEdit = false
+  seq: number,
+  options: { claimed?: readonly TrackedSpan[]; knownEdit?: boolean } = {}
 ): readonly QuotedEntry[] {
+  const { claimed = [], knownEdit = false } = options
   const list = $quotesBySession.get()[key] ?? []
   const prev = trackedDrafts.get(key)
+  const prevSeq = trackedSeqs.get(key) ?? 0
   if (list.length === 0 || prev === undefined) {
-    trackedDrafts.set(key, draft)
+    setTrackedDraft(key, draft, seq)
     return list
   }
 
+  // A plugin write is a known edit; anything else is judged by the user edits
+  // recorded since the previous read (none → unobserved → opaque).
+  const edits = knownEdit || prev === draft ? null : editsSince(key, prevSeq)
   const starts = reconcileSpans(
     prev,
     draft,
     list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-    claimed,
-    knownEdit
+    { claimed, knownEdit, replacedLength: edits?.replacedLength ?? 0, opaque: edits?.opaque ?? false }
   )
   const next: QuotedEntry[] = []
   list.forEach((entry, i) => {
@@ -469,9 +566,10 @@ function followDraft(
     next.push(start === entry.start ? entry : { ...entry, start })
   })
 
-  trackedDrafts.set(key, draft)
+  setTrackedDraft(key, draft, seq)
   const changed = next.length !== list.length || next.some((entry, i) => entry !== list[i])
   if (changed) setSessionEntries(key, next)
+  pruneEditHints()
   return next
 }
 
@@ -488,14 +586,16 @@ export function recordQuoteForSession(
     before: string
     after: string
     span: TrackedSpan
+    /** `currentEditSeq()` captured before `before` was read. */
+    seq: number
   }
 ): QuotedEntry {
   const key = keyOf(stripKeyOrSessionId)
   // Edits made since the last sync, then the append itself — a known edit at
   // the end (plus any chip hydration), whose new span is reserved so no older
   // entry can be re-anchored onto it.
-  followDraft(key, payload.before)
-  const existing = followDraft(key, payload.after, [payload.span], true)
+  followDraft(key, payload.before, payload.seq)
+  const existing = followDraft(key, payload.after, payload.seq, { claimed: [payload.span], knownEdit: true })
 
   const preview = createQuotePreview(payload.rawText)
   entryCounter += 1
@@ -516,7 +616,7 @@ export function recordQuoteForSession(
     ...currentMap,
     [key]: [...existing, entry].slice(-MAX_QUOTES_PER_SESSION)
   }
-  trackedDrafts.set(key, payload.after)
+  setTrackedDraft(key, payload.after, payload.seq)
 
   // Bound total tracked sessions to prevent unbounded growth in long-lived windows.
   const keys = Object.keys(nextMap)
@@ -524,7 +624,7 @@ export function recordQuoteForSession(
     const oldestKey = keys.find((k) => k !== key)
     if (oldestKey) {
       delete nextMap[oldestKey]
-      trackedDrafts.delete(oldestKey)
+      forgetTrackedDraft(oldestKey)
     }
   }
 
@@ -544,16 +644,21 @@ export function dropQuoteEntry(stripKeyOrSessionId: string | null, entryId: stri
 
 export function clearSessionQuotes(stripKeyOrSessionId: string | null): void {
   const key = keyOf(stripKeyOrSessionId)
-  trackedDrafts.delete(key)
+  forgetTrackedDraft(key)
   if (!(key in $quotesBySession.get())) return
   setSessionEntries(key, [])
 }
 
 /**
  * Reconcile a session's tracked quotes with its live draft (by position, see
- * `followDraft`) and return the survivors with their current offsets.
+ * `followDraft`) and return the survivors with their current offsets. `seq` is
+ * `currentEditSeq()` captured BEFORE the draft was read.
  */
-export function syncTrackedQuotes(stripKeyOrSessionId: string | null, liveDraft: string): readonly QuotedEntry[] {
+export function syncTrackedQuotes(
+  stripKeyOrSessionId: string | null,
+  liveDraft: string,
+  seq: number
+): readonly QuotedEntry[] {
   const key = keyOf(stripKeyOrSessionId)
   const list = $quotesBySession.get()[key]
   if (!list || list.length === 0) return []
@@ -561,7 +666,7 @@ export function syncTrackedQuotes(stripKeyOrSessionId: string | null, liveDraft:
     clearSessionQuotes(key)
     return []
   }
-  return followDraft(key, liveDraft)
+  return followDraft(key, liveDraft, seq)
 }
 
 /**
@@ -573,13 +678,14 @@ export function commitTrackedDraft(
   stripKeyOrSessionId: string | null,
   edited: string,
   survivors: readonly QuotedEntry[],
-  painted: string
+  painted: string,
+  seq: number
 ): void {
   const key = keyOf(stripKeyOrSessionId)
   setSessionEntries(key, survivors)
   if (survivors.length === 0) return
-  trackedDrafts.set(key, edited)
-  followDraft(key, painted, [], true)
+  setTrackedDraft(key, edited, seq)
+  followDraft(key, painted, seq, { knownEdit: true })
 }
 
 export function resetAllState(): void {
@@ -588,6 +694,9 @@ export function resetAllState(): void {
   lastCapturedSnapshot = null
   mountedSurfaces.clear()
   trackedDrafts.clear()
+  trackedSeqs.clear()
+  editHints = []
+  editSeq = 0
   $activeSelection.set(null)
   $quotesBySession.set({})
   $popoverHostToken.set(null)

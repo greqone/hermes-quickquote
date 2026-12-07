@@ -18,6 +18,7 @@ import {
   clearSessionQuotes,
   commitTrackedDraft,
   composerAddressFromStripKey,
+  currentEditSeq,
   FRESH_SESSION_KEY,
   getPluginGeneration,
   getRecentCapturedSelection,
@@ -97,6 +98,7 @@ export async function quoteSelection(explicit?: CapturedSelection | null): Promi
       return false
     }
 
+    const seq = currentEditSeq()
     const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock)
     if (!result || gen !== getPluginGeneration()) {
       return false
@@ -111,10 +113,11 @@ export async function quoteSelection(explicit?: CapturedSelection | null): Promi
         codeLanguage: selection.codeLanguage,
         before: result.before,
         after: result.after,
-        span: result.span
+        span: result.span,
+        seq
       })
     } else {
-      syncTrackedQuotes(dest.stripKey, result.after)
+      syncTrackedQuotes(dest.stripKey, result.after, seq)
     }
 
     clearRememberedSelection()
@@ -219,10 +222,11 @@ export async function removeTrackedQuote(
   return enqueueComposerOp(key, async () => {
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false
 
+    const seq = currentEditSeq()
     const draft = await readComposerDraft(address)
     if (draft === null || gen !== getPluginGeneration()) return false
 
-    const survivors = syncTrackedQuotes(key, draft)
+    const survivors = syncTrackedQuotes(key, draft, seq)
     const target = survivors.find((item) => item.id === entry.id)
     if (!target) return true // Already gone from the draft; the strip just caught up.
 
@@ -244,7 +248,8 @@ export async function removeTrackedQuote(
         const start = shifted[i]
         return start === null || start === undefined ? [] : [{ ...item, start }]
       }),
-      after
+      after,
+      seq
     )
     focusComposer(address)
     tapHaptic()
@@ -265,10 +270,11 @@ export async function clearTrackedQuotes(
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false
     if (($quotesBySession.get()[key] ?? []).length === 0) return false
 
+    const seq = currentEditSeq()
     const draft = await readComposerDraft(address)
     if (draft === null || gen !== getPluginGeneration()) return false
 
-    const survivors = syncTrackedQuotes(key, draft)
+    const survivors = syncTrackedQuotes(key, draft, seq)
     if (survivors.length === 0) return true
 
     // Back to front, so earlier offsets stay valid while later spans go.
@@ -311,9 +317,10 @@ export async function syncSessionQuotesWithDraft(
     const current = $quotesBySession.get()[key]
     if (!current || current.length === 0) return
 
+    const seq = currentEditSeq()
     const draft = await readComposerDraft(address)
     if (draft === null || gen !== getPluginGeneration()) return
-    syncTrackedQuotes(key, draft)
+    syncTrackedQuotes(key, draft, seq)
   })
 }
 

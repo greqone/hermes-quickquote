@@ -264,22 +264,24 @@ export function shiftThroughEdit(spans: readonly TrackedSpan[], edit: DraftEdit 
   })
 }
 
-function mapSpans(
+/** Slack (chars) around a user replacement's bound, for line breaks counted differently. */
+const REPLACE_SLACK = 2
+
+/**
+ * Re-anchor spans a KNOWN edit (the plugin's own write plus Desktop's chip
+ * hydration) cut through: only when no free copy of the span's text vanished
+ * and exactly one copy sits in the edited window. Never used for user edits.
+ */
+function reanchorKnown(
   prev: string,
   next: string,
   spans: readonly TrackedSpan[],
   claimed: readonly TrackedSpan[],
-  edit: DraftEdit | null
-): Array<number | null> {
-  const result = shiftThroughEdit(spans, edit)
-  if (!edit) return result
-
+  edit: DraftEdit,
+  result: Array<number | null>
+): void {
   spans.forEach((span, i) => {
     if (result[i] !== null) return
-    // Re-anchor a cut-through span only if the edit destroyed no free copy of
-    // its text (same count before and after) and exactly one copy sits in the
-    // edited window. Otherwise the quote may be gone and a copy the user typed
-    // could be mistaken for it.
     const othersPrev = spans.filter((_, j) => j !== i)
     const othersNext: TrackedSpan[] = [...claimed]
     result.forEach((start, j) => {
@@ -293,37 +295,75 @@ function mapSpans(
     const inWindow = after.filter((idx) => idx >= lo && idx + span.block.length <= hi)
     result[i] = inWindow.length === 1 ? inWindow[0]! : null
   })
-  return result
+}
+
+export interface ReconcileOptions {
+  /** Spans reserved for a quote being added; never handed to another entry. */
+  readonly claimed?: readonly TrackedSpan[]
+  /** The plugin made this edit (its own write + the host's chip hydration). */
+  readonly knownEdit?: boolean
+  /**
+   * Upper bound on the text a user edit replaced (a selection typed / pasted
+   * over). The smallest diff can make a replaced quote look untouched when the
+   * new text repeats it, so every span within that distance of the change is
+   * lost.
+   */
+  readonly replacedLength?: number
+  /** A user edit of unknown extent (undo / redo / spelling replacement): any change loses every span. */
+  readonly opaque?: boolean
 }
 
 /**
  * Follow tracked quote spans from one draft snapshot to the next.
  *
- * Spans outside the edited region keep (or shift) their exact position, so an
- * identical paragraph the user types elsewhere is never mistaken for the
- * quote. A span whose text or line boundaries changed (the user edited the
- * quote) is lost (null). `claimed` spans (a quote just appended) are never
- * handed to another entry.
+ * User edits: a span keeps (or shifts) its exact position only when it lies
+ * outside the change under BOTH extreme diff alignments (common prefix first
+ * and common suffix first), so repeated text around an insertion or deletion
+ * can never move it onto identical text the user typed. A replaced selection
+ * (`replacedLength`) can hide inside a smaller diff when the new text repeats
+ * the old — every span near it is lost. `opaque` edits drop everything. A span
+ * is never re-found by searching for its text: when in doubt it is lost (null).
  *
- * With `knownEdit = false` (edits the plugin did not make) both diff
- * alignments must agree; when repeated text makes the edit ambiguous the span
- * is reported lost instead of guessed. Never guesses.
+ * Known edits (the plugin's own writes) may re-anchor a span the hydration
+ * diff cut through, see `reanchorKnown`. Spans whose text or line boundaries
+ * changed are always lost.
  */
 export function reconcileSpans(
   prev: string,
   next: string,
   spans: readonly TrackedSpan[],
-  claimed: readonly TrackedSpan[] = [],
-  knownEdit = false
+  options: ReconcileOptions = {}
 ): Array<number | null> {
-  const primary = mapSpans(prev, next, spans, claimed, diffDrafts(prev, next))
-  const agreed = knownEdit
-    ? primary
-    : (() => {
-        const alt = mapSpans(prev, next, spans, claimed, diffDrafts(prev, next, true))
-        return primary.map((start, i) => (start === alt[i] ? start : null))
-      })()
-  return agreed.map((start, i) => (start !== null && isLineBoundedAt(next, start, spans[i]!.block) ? start : null))
+  const { claimed = [], knownEdit = false, replacedLength = 0, opaque = false } = options
+  const validate = (starts: Array<number | null>) =>
+    starts.map((start, i) => (start !== null && isLineBoundedAt(next, start, spans[i]!.block) ? start : null))
+
+  const primary = diffDrafts(prev, next)
+  if (!primary) return validate(spans.map((span) => span.start))
+  if (!knownEdit && opaque) return spans.map(() => null)
+
+  if (knownEdit) {
+    const result = shiftThroughEdit(spans, primary)
+    reanchorKnown(prev, next, spans, claimed, primary, result)
+    return validate(result)
+  }
+
+  // User edit: both extreme alignments must agree on every span.
+  const alternate = diffDrafts(prev, next, true)!
+  const viaPrefix = shiftThroughEdit(spans, primary)
+  const viaSuffix = shiftThroughEdit(spans, alternate)
+  const agreed = viaPrefix.map((start, i) => (start === viaSuffix[i] ? start : null))
+
+  if (replacedLength > 0) {
+    // A replaced selection [a, a+L) always lies within
+    // [suffixDiff.oldEnd - L, prefixDiff.start + L): any span near that hull is lost.
+    const lo = Math.min(primary.start, alternate.start) - replacedLength - REPLACE_SLACK
+    const hi = Math.max(primary.oldEnd, alternate.oldEnd) + replacedLength + REPLACE_SLACK
+    spans.forEach((span, i) => {
+      if (overlaps(span.start, span.block.length, lo, hi - lo)) agreed[i] = null
+    })
+  }
+  return validate(agreed)
 }
 
 /**
@@ -364,16 +404,29 @@ export function removeSpan(draft: string, start: number, length: number): string
   return removeSpanWithEdit(draft, start, length).text
 }
 
-/** Reference values may come back fenced (`@file:x` → @file:`x`); compare without fences. */
-function withoutRefFences(text: string): string {
-  return text.replace(/[`"']/g, '')
+/** Desktop's composer reference token: `@kind:value`, value bare or fenced. */
+const REFERENCE_TOKEN = /@([a-z]+):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
+
+/**
+ * A reference's canonical form, as Desktop hydrates it into a chip: fences
+ * dropped, and a bare value sheds trailing sentence punctuation
+ * (`@file:report.md.` → `@file:report.md`, reference-kinds.ts
+ * `unwrapReferenceValue`).
+ */
+function canonicalReferences(text: string): string {
+  return text.replace(REFERENCE_TOKEN, (_match, kind: string, raw: string) => {
+    const head = raw[0]
+    const fenced = raw.length >= 2 && (head === '`' || head === '"' || head === "'") && raw[raw.length - 1] === head
+    return `@${kind}:${fenced ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')}`
+  })
 }
 
 /**
  * Find the quote the plugin just appended in the host's post-paint readback:
  * the last `n` lines (n = the block's line count), accepted when they equal the
- * block or differ only by the reference fences Desktop adds while hydrating
- * chips. Null when the readback does not end with that quote.
+ * block or differ only by how Desktop hydrates references into chips (fences,
+ * shed sentence punctuation). The painted text is what gets tracked. Null when
+ * the readback does not end with that quote (then it is not tracked).
  */
 export function locateAppendedBlock(readback: string, block: string): TrackedSpan | null {
   const trimmed = readback.replace(/\s+$/, '')
@@ -381,7 +434,7 @@ export function locateAppendedBlock(readback: string, block: string): TrackedSpa
   const lines = trimmed.split('\n')
   if (lines.length < lineCount) return null
   const candidate = lines.slice(-lineCount).join('\n')
-  if (candidate !== block && withoutRefFences(candidate) !== withoutRefFences(block)) return null
+  if (candidate !== block && canonicalReferences(candidate) !== canonicalReferences(block)) return null
   return { start: trimmed.length - candidate.length, block: candidate }
 }
 

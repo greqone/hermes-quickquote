@@ -14,19 +14,20 @@ import { clearTrackedQuotes, copySelectionAsQuote, quoteSelection, syncAllTracke
 import { ComposerQuoteSurface } from './components/ComposerQuoteStrip'
 import { QuickQuoteSettingsPage } from './components/SettingsPage'
 import { fallbackTranslate, LOCALE_BUNDLES, PLUGIN_ID } from './i18n'
-import { captureValidSelection } from './selection'
+import { captureValidSelection, composerSurfaceIdOf } from './selection'
 import { DEFAULT_QUOTE_COMBO } from './shortcut'
 import {
   $activeSelection,
-  $settings,
   bindSelectionOwner,
   clearRememberedSelection,
   ensurePopoverHostForSelection,
   hasAnyTrackedQuotes,
   initStorage,
+  noteComposerEdit,
   rememberCapturedSelection,
   resetAllState,
-  resolveFocusedDestination
+  resolveFocusedDestination,
+  $settings
 } from './state'
 
 export const KEYBIND_QUOTE_ID = 'quickquote.quoteSelection'
@@ -34,6 +35,33 @@ const SELECTION_SETTLE_MS = 45
 const POINTER_SETTLE_MS = 15
 const KEYBOARD_SETTLE_MS = 20
 const DRAFT_SYNC_DEBOUNCE_MS = 160
+
+/** Input types whose extent the selection cannot bound. */
+const OPAQUE_INPUT_TYPES = new Set([
+  'historyUndo',
+  'historyRedo',
+  'insertFromDrop',
+  'deleteByDrag',
+  'insertReplacementText',
+  'insertFromYank',
+  'insertTranspose'
+])
+
+/**
+ * What a selection-replacing edit is about to replace: its length for a plain
+ * single-line text selection, opaque when it spans line breaks or chips
+ * (their serialized length differs from the rendered text).
+ */
+function selectionReplacement(): { length?: number; opaque?: boolean } {
+  const selection = typeof window !== 'undefined' ? window.getSelection?.() : null
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return { length: 0 }
+  for (let i = 0; i < selection.rangeCount; i += 1) {
+    const fragment = selection.getRangeAt(i).cloneContents()
+    if (Array.from(fragment.childNodes).some((node) => node.nodeType !== Node.TEXT_NODE)) return { opaque: true }
+  }
+  const text = selection.toString()
+  return text.includes('\n') ? { opaque: true } : { length: Math.max(1, text.length) }
+}
 /**
  * Safety net while quotes are tracked: a queued send clears the composer only
  * when the gateway accepts it, which no plugin event reports, so the strip
@@ -264,6 +292,55 @@ function registerQuickQuote(ctx: PluginContext): void {
         scheduleSelectionRefresh(KEYBOARD_SETTLE_MS)
       }
     })
+
+    // Edit provenance (see state.ts `noteComposerEdit`): observed in the
+    // capture phase, before Desktop's handlers change the composer DOM.
+    const editorOf = (event: Event): Element | null => {
+      const target = event.target instanceof Element ? event.target : null
+      return target?.closest('[contenteditable="true"], textarea') ?? null
+    }
+    const inEditor = (event: Event) => editorOf(event) !== null
+    // Stamp each edit with its chat surface so only that session's draft change is explained by it.
+    const noteEdit = (event: Event, hint: { length?: number; opaque?: boolean }) =>
+      noteComposerEdit({ ...hint, surfaceId: composerSurfaceIdOf(editorOf(event) as HTMLElement | null) })
+    const noteSelectionEdit = (event: Event) => noteEdit(event, selectionReplacement())
+
+    ctx.addEventListener(
+      document,
+      'beforeinput',
+      (event: Event) => {
+        if (!inEditor(event)) return
+        const inputType = (event as InputEvent).inputType ?? ''
+        if (OPAQUE_INPUT_TYPES.has(inputType)) noteEdit(event, { opaque: true })
+        else noteSelectionEdit(event)
+      },
+      { capture: true }
+    )
+    ctx.addEventListener(document, 'paste', (event: Event) => inEditor(event) && noteSelectionEdit(event), {
+      capture: true
+    })
+    ctx.addEventListener(document, 'cut', (event: Event) => inEditor(event) && noteSelectionEdit(event), {
+      capture: true
+    })
+    ctx.addEventListener(document, 'drop', (event: Event) => inEditor(event) && noteEdit(event, { opaque: true }), {
+      capture: true
+    })
+    ctx.addEventListener(
+      document,
+      'keydown',
+      (event: Event) => {
+        if (!inEditor(event)) return
+        const kb = event as KeyboardEvent
+        const key = kb.key.toLowerCase()
+        // Desktop owns undo / redo and repaints whole snapshots.
+        const undoRedo = (kb.ctrlKey || kb.metaKey) && !kb.altKey && (key === 'z' || (key === 'y' && !kb.shiftKey))
+        // Other keyboard edits Desktop paints itself (completions, chip commits) are local to the caret.
+        noteEdit(event, undoRedo ? { opaque: true } : { length: 0 })
+      },
+      { capture: true }
+    )
+    // Repaints Desktop does on its own (queue edit, restore, voice, a clicked
+    // completion) record no edit; a change with no recorded edit is opaque.
 
     // Keep the strip honest while the user edits a draft by hand.
     ctx.addEventListener(document, 'input', (event: Event) => {

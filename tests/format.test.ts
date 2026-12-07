@@ -139,10 +139,16 @@ describe('position tracking (reconcileSpans)', () => {
     expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([0])
   })
 
-  it('re-anchors a cut-through span only to a single intact candidate', () => {
+  it('re-anchors a span a known (plugin / hydration) edit cut through, only to a single intact candidate', () => {
     const prev = 'x\n> alpha\ny'
     const next = 'x\n\n> alpha\n\ny'
-    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([3])
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')], { knownEdit: true })).toEqual([3])
+  })
+
+  it('never re-anchors a span a user edit cut through (safe direction: lost)', () => {
+    const prev = 'x\n> alpha\ny'
+    const next = 'x\n\n> alpha\n\ny'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([null])
   })
 
   it('reports a line-boundary break as lost', () => {
@@ -156,8 +162,10 @@ describe('position tracking (reconcileSpans)', () => {
     const next = 'Intro\n\n> alpha\n\n'
     const appended = { start: 7, block: '> alpha' }
     // An entry whose own text vanished must not adopt the newly appended copy.
-    expect(reconcileSpans('> alpha\n\nIntro', next, [{ start: 0, block: '> alpha' }], [appended])).toEqual([null])
-    expect(reconcileSpans(prev, next, [], [appended])).toEqual([])
+    expect(
+      reconcileSpans('> alpha\n\nIntro', next, [{ start: 0, block: '> alpha' }], { claimed: [appended], knownEdit: true })
+    ).toEqual([null])
+    expect(reconcileSpans(prev, next, [], { claimed: [appended], knownEdit: true })).toEqual([])
   })
 })
 
@@ -187,6 +195,40 @@ describe('position tracking — ambiguity (adversarial)', () => {
     const { text, edit } = removeSpanWithEdit(prev, 0, 5)
     expect(text).toBe('> dup\n\n')
     expect(shiftThroughEdit([{ start: 7, block: '> dup' }], edit)).toEqual([0])
+  })
+})
+
+describe('position tracking — replacements (wave 3)', () => {
+  const quote = '> Use the stable API.'
+
+  it('loses a quote a pasted draft replaced, even when the paste repeats it below a heading', () => {
+    const prev = `${quote}\n\n`
+    const next = `Release notes\n\n${quote}\n\nSee the migration guide.`
+    expect(reconcileSpans(prev, next, [{ start: 0, block: quote }], { replacedLength: prev.length })).toEqual([null])
+  })
+
+  it('loses a quote a pasted draft replaced, even when the paste repeats it at offset zero', () => {
+    const prev = `${quote}\n\n`
+    const next = `${quote}\n\nSee the migration guide.`
+    expect(reconcileSpans(prev, next, [{ start: 0, block: quote }], { replacedLength: prev.length })).toEqual([null])
+  })
+
+  it('loses every quote on an opaque edit (undo, drop, multi-line selection)', () => {
+    expect(reconcileSpans(`${quote}\n\n`, `${quote}\n\nx`, [{ start: 0, block: quote }], { opaque: true })).toEqual([
+      null
+    ])
+  })
+
+  it('keeps a quote far away from a small replacement elsewhere', () => {
+    const prev = `${quote}\n\nMy draft has a tpyo here.`
+    const next = `${quote}\n\nMy draft has a typo here.`
+    expect(reconcileSpans(prev, next, [{ start: 0, block: quote }], { replacedLength: 4 })).toEqual([0])
+  })
+
+  it('still follows a plain follow-up typed after the quote', () => {
+    expect(reconcileSpans(`${quote}\n\n`, `${quote}\n\nSee the migration guide.`, [{ start: 0, block: quote }])).toEqual([
+      0
+    ])
   })
 })
 
@@ -222,6 +264,18 @@ describe('locateAppendedBlock', () => {
       start: painted.indexOf('> See'),
       block: '> See @file:`notes.md`'
     })
+  })
+
+  it('accepts a bare reference whose sentence punctuation Desktop shed while hydrating', () => {
+    const painted = '> Review @file:`report.md`\n\n'
+    expect(locateAppendedBlock(painted, '> Review @file:report.md.')).toEqual({
+      start: 0,
+      block: '> Review @file:`report.md`'
+    })
+  })
+
+  it('does not treat punctuation inside a fenced reference as sheddable', () => {
+    expect(locateAppendedBlock('> See @file:`a.md`\n\n', '> See @file:`a.md.`')).toBeNull()
   })
 
   it('refuses when the draft does not end with the quote', () => {

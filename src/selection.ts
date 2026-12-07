@@ -375,3 +375,21 @@ export function captureValidSelection(
     anchorKey
   }
 }
+
+/** Desktop stamps the composer host with its ChatView's surface id, docked or floating. */
+export function composerSurfaceIdOf(el: HTMLElement | null): string | null {
+  return (
+    el?.closest('[data-composer-owner]')?.getAttribute('data-composer-owner') ??
+    el?.closest('[data-composer-surface-id]')?.getAttribute('data-composer-surface-id') ??
+    null
+  )
+}
+
+/** `main` / `tile:<id>` of this composer; a floating host carries it as `data-floating-composer-target`. */
+export function composerTargetOf(el: HTMLElement | null): string | null {
+  return (
+    el?.closest('[data-floating-composer-target]')?.getAttribute('data-floating-composer-target') ??
+    el?.closest('[data-composer-target]')?.getAttribute('data-composer-target') ??
+    null
+  )
+}

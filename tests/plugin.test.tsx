@@ -13,7 +13,7 @@ import {
   type PluginSettingsPage
 } from '@hermes/plugin-sdk'
 import plugin from '../src/plugin'
-import { $activeSelection, $popoverHostToken, $quotesBySession, resetAllState } from '../src/state'
+import { $activeSelection, $popoverHostToken, $quotesBySession, noteComposerEdit, resetAllState } from '../src/state'
 import {
   __mockComposer,
   __mockLocale,
@@ -188,6 +188,12 @@ async function click(el: Element) {
     fireEvent.click(el)
     for (let i = 0; i < 8; i += 1) await Promise.resolve()
   })
+}
+
+/** A user edit the way the real composer produces it: provenance recorded first (beforeinput / paste), then the DOM changes. */
+function userTypes(sessionId: string, text: string, replaced: { length?: number; opaque?: boolean } = { length: 0 }) {
+  noteComposerEdit(replaced)
+  __mockComposer.drafts.set(sessionId, text)
 }
 
 function MainSurface({
@@ -371,7 +377,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
     expect($quotesBySession.get()['sess-main']).toHaveLength(2)
     expect(document.querySelector('[data-quickquote-ui="composer-strip"]')?.textContent).toContain('2 quotes')
 
-    __mockComposer.drafts.set('sess-main', `${__mockComposer.drafts.get('sess-main')}Please compare both points.`)
+    userTypes('sess-main', `${__mockComposer.drafts.get('sess-main')}Please compare both points.`)
 
     await click(screen.getByRole('button', { name: 'Clear all' }))
 
@@ -584,7 +590,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
     expect(__mockComposer.drafts.get('sess-main')).toBe('> alpha\n\n')
 
     // The user writes a reply and then their own `> alpha` paragraph.
-    __mockComposer.drafts.set('sess-main', '> alpha\n\nMy reply\n\n> alpha')
+    userTypes('sess-main', '> alpha\n\nMy reply\n\n> alpha')
     await flushAsync(1100)
 
     await click(screen.getByRole('button', { name: 'Remove quote: alpha' }))
@@ -602,7 +608,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
 
     // A second quote (XML style, fenced code) that contains `> alpha` on its own line.
     const xml = '<quote>\n```\n\n> alpha\n\n```\n</quote>'
-    const { recordQuoteForSession } = await import('../src/state')
+    const { currentEditSeq, recordQuoteForSession } = await import('../src/state')
     const before = __mockComposer.drafts.get('sess-main')!
     const after = `${before}${xml}\n\n`
     __mockComposer.drafts.set('sess-main', after)
@@ -613,7 +619,8 @@ describe('hermes-quickquote plugin end-to-end', () => {
         codeLanguage: null,
         before,
         after,
-        span: { start: before.length, block: xml }
+        span: { start: before.length, block: xml },
+        seq: currentEditSeq()
       })
     })
 
@@ -633,7 +640,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
 
     await selectAndSettle(document.getElementById('tight')!.firstChild!, 0, 7)
     await click(screen.getByRole('button', { name: 'Quote selected text' }))
-    __mockComposer.drafts.set('sess-main', '> Keep me\nMy reply')
+    userTypes('sess-main', '> Keep me\nMy reply')
     await flushAsync(1100)
 
     expect($quotesBySession.get()['sess-main']).toHaveLength(1)
@@ -648,7 +655,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
 
     await selectAndSettle(document.getElementById('edited')!.firstChild!, 0, 8)
     await click(screen.getByRole('button', { name: 'Quote selected text' }))
-    __mockComposer.drafts.set('sess-main', '> Original, reworded by me\n\n')
+    userTypes('sess-main', '> Original, reworded by me\n\n')
     await flushAsync(1100)
 
     expect($quotesBySession.get()['sess-main']).toBeUndefined()
@@ -673,6 +680,107 @@ describe('hermes-quickquote plugin end-to-end', () => {
     expect($quotesBySession.get()['sess-main']).toHaveLength(1)
 
     await click(screen.getByRole('button', { name: 'Remove quote: twin' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('')
+  })
+
+  it('Remove never deletes text from a draft the user replaced wholesale (Ctrl+A + paste)', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="replaced" text="Use the stable API." />)
+
+    await selectAndSettle(document.getElementById('replaced')!.firstChild!, 0, 19)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    const quoted = __mockComposer.drafts.get('sess-main')!
+    expect(quoted).toBe('> Use the stable API.\n\n')
+
+    // Select-all + paste of a draft that happens to repeat the quote line.
+    const pasted = 'Release notes\n\n> Use the stable API.\n\nSee the migration guide.'
+    userTypes('sess-main', pasted, { length: quoted.length })
+    await flushAsync(1100)
+
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+    expect(screen.queryByRole('button', { name: /Remove quote/ })).toBeNull()
+    expect(__mockComposer.drafts.get('sess-main')).toBe(pasted)
+  })
+
+  it('treats a draft change with no observed edit (Desktop repaint) as opaque', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="repaint" text="Use the stable API." />)
+
+    await selectAndSettle(document.getElementById('repaint')!.firstChild!, 0, 19)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    __mockComposer.drafts.set('sess-main', '> Use the stable API.\n\nSee the migration guide.')
+    await flushAsync(1100)
+
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+  })
+
+  it('records provenance from real composer events (paste over a selection, undo)', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(
+      <>
+        <MainSurface h={h} replyId="events" text="Use the stable API." />
+        <div contentEditable="true" id="fake-editor" suppressContentEditableWarning>
+          {'> Use the stable API.'}
+        </div>
+      </>
+    )
+
+    await selectAndSettle(document.getElementById('events')!.firstChild!, 0, 19)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    // Select the whole editor text, then paste (the event fires before the DOM changes).
+    const editor = document.getElementById('fake-editor')!
+    const range = document.createRange()
+    range.selectNodeContents(editor)
+    window.getSelection()!.removeAllRanges()
+    window.getSelection()!.addRange(range)
+    fireEvent.paste(editor)
+    __mockComposer.drafts.set('sess-main', '> Use the stable API.\n\nSee the migration guide.')
+    await flushAsync(1100)
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+  })
+
+  it('keeps tracking through ordinary typing recorded by keydown at a collapsed caret', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(
+      <>
+        <MainSurface h={h} replyId="typing" text="Use the stable API." />
+        <div contentEditable="true" id="typing-editor" suppressContentEditableWarning />
+      </>
+    )
+
+    await selectAndSettle(document.getElementById('typing')!.firstChild!, 0, 19)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    window.getSelection()!.removeAllRanges()
+    fireEvent.keyDown(document.getElementById('typing-editor')!, { key: 'S' })
+    __mockComposer.drafts.set('sess-main', '> Use the stable API.\n\nS')
+    await flushAsync(1100)
+
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+    await click(screen.getByRole('button', { name: 'Remove quote: Use the stable API.' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('S')
+  })
+
+  it('tracks a quote whose bare file reference lost its sentence period while hydrating', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="refdot" text="Review @file:report.md." />)
+    __mockComposer.setDraft.mockImplementation(async (id: string | null, text: string) => {
+      // Desktop: bare `@file:x.` hydrates to a chip that reads back fenced, without the period.
+      __mockComposer.drafts.set(id ?? '', text.replace(/@file:([^\s`]+?)[.,;!?]*(?=\s|$)/g, '@file:`$1`'))
+      return true
+    })
+
+    await selectAndSettle(document.getElementById('refdot')!.firstChild!, 0, 23)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> Review @file:`report.md`\n\n')
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+
+    await click(screen.getByRole('button', { name: /Remove quote: Review/ }))
     expect(__mockComposer.drafts.get('sess-main')).toBe('')
   })
 
@@ -833,7 +941,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
     await selectAndSettle(document.getElementById('keep')!.firstChild!, 0, 9)
     await click(screen.getByRole('button', { name: 'Quote selected text' }))
 
-    __mockComposer.drafts.set('sess-main', `${__mockComposer.drafts.get('sess-main')}My follow-up`)
+    userTypes('sess-main', `${__mockComposer.drafts.get('sess-main')}My follow-up`)
     act(() => {
       h.emitGatewayEvent({ type: 'message.start', session_id: 'other' })
     })
