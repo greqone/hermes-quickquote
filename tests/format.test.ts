@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest'
 import {
   composeDraftWithQuote,
   createQuotePreview,
-  findExactBlockOccurrences,
+  diffDrafts,
   formatQuoteBlock,
+  locateAppendedBlock,
   normalizeQuotedText,
-  removeQuoteFromDraft
+  reconcileSpans,
+  removeSpan
 } from '../src/format'
 
 describe('normalizeQuotedText', () => {
@@ -82,7 +84,7 @@ describe('formatQuoteBlock', () => {
   })
 })
 
-describe('composeDraftWithQuote & removeQuoteFromDraft', () => {
+describe('composeDraftWithQuote', () => {
   it('inserts into an empty draft with trailing blank line ready for typing', () => {
     expect(composeDraftWithQuote('', '> Quoted text')).toBe('> Quoted text\n\n')
     expect(composeDraftWithQuote('   ', '> Quoted text')).toBe('> Quoted text\n\n')
@@ -93,64 +95,113 @@ describe('composeDraftWithQuote & removeQuoteFromDraft', () => {
     expect(composeDraftWithQuote('> Point A\n\n', '> Point B')).toBe('> Point A\n\n> Point B\n\n')
     expect(composeDraftWithQuote('Intro\n', '> Point A')).toBe('Intro\n\n> Point A\n\n')
   })
+})
 
-  it('removes a single quote and cleans up to empty draft', () => {
-    const draft = composeDraftWithQuote('', '> Point A')
-    expect(removeQuoteFromDraft(draft, '> Point A')).toEqual({ nextDraft: '', removed: true })
+describe('position tracking (reconcileSpans)', () => {
+  const span = (draft: string, block: string, nth = 0) => {
+    let idx = -1
+    for (let i = 0; i <= nth; i += 1) idx = draft.indexOf(block, idx + 1)
+    return { start: idx, block }
+  }
+
+  it('keeps following a quote when the user types the same paragraph below it', () => {
+    const prev = '> alpha\n\n'
+    const next = '> alpha\n\nMy reply\n\n> alpha'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([0])
   })
 
-  it('removes one quote while preserving remaining quotes and user prose', () => {
-    const d1 = composeDraftWithQuote('', '> Point A')
-    const d2 = composeDraftWithQuote(d1, '> Point B')
-    const withComment = `${d2}What about Point A?`
+  it('shifts a quote when the user types above it', () => {
+    const prev = 'Intro\n\n> alpha\n\n'
+    const next = 'Intro, edited a lot\n\n> alpha\n\n'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([next.indexOf('> alpha')])
+  })
 
-    const removed = removeQuoteFromDraft(withComment, '> Point B')
-    expect(removed).toEqual({
-      nextDraft: '> Point A\n\nWhat about Point A?',
-      removed: true
+  it('loses a quote the user edited instead of re-matching it elsewhere', () => {
+    const prev = '> alpha\n\nnote > alpha'
+    const next = '> alpha EDITED\n\nnote > alpha'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([null])
+  })
+
+  it('never re-anchors onto a line inside another tracked quote', () => {
+    const xml = '<quote>\n```\n> alpha\n```\n</quote>'
+    const prev = `> alpha\n\n${xml}\n\n`
+    const spans = [span(prev, '> alpha'), span(prev, xml)]
+    // The user deletes the first quote by hand.
+    const next = `${xml}\n\n`
+    expect(reconcileSpans(prev, next, spans)).toEqual([null, 0])
+  })
+
+  it('keeps a quote when only the blank line under it was replaced by a reply', () => {
+    const prev = '> alpha\n\n'
+    const next = '> alpha\nMy reply'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([0])
+  })
+
+  it('re-anchors a cut-through span only to a single intact candidate', () => {
+    const prev = 'x\n> alpha\ny'
+    const next = 'x\n\n> alpha\n\ny'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([3])
+  })
+
+  it('reports a line-boundary break as lost', () => {
+    const prev = '> alpha\n\n'
+    const next = 'lead > alpha\n\n'
+    expect(reconcileSpans(prev, next, [span(prev, '> alpha')])).toEqual([null])
+  })
+
+  it('does not hand a reserved (just appended) span to an older entry', () => {
+    const prev = 'Intro'
+    const next = 'Intro\n\n> alpha\n\n'
+    const appended = { start: 7, block: '> alpha' }
+    // An entry whose own text vanished must not adopt the newly appended copy.
+    expect(reconcileSpans('> alpha\n\nIntro', next, [{ start: 0, block: '> alpha' }], [appended])).toEqual([null])
+    expect(reconcileSpans(prev, next, [], [appended])).toEqual([])
+  })
+})
+
+describe('removeSpan', () => {
+  it('removes a quote and the blank lines it owned, keeping user prose', () => {
+    const draft = '> Point A\n\n> Point B\n\nWhat about Point A?'
+    expect(removeSpan(draft, draft.indexOf('> Point B'), '> Point B'.length)).toBe('> Point A\n\nWhat about Point A?')
+  })
+
+  it('returns an empty draft when the only quote goes', () => {
+    expect(removeSpan('> Point A\n\n', 0, 9)).toBe('')
+  })
+
+  it('keeps the caret line under a remaining trailing quote', () => {
+    const draft = '> Point A\n\n> Point B\n\n'
+    expect(removeSpan(draft, draft.indexOf('> Point B'), 9)).toBe('> Point A\n\n')
+  })
+
+  it('never touches an identical paragraph written after the quote', () => {
+    const draft = '> alpha\n\nMy reply\n\n> alpha'
+    expect(removeSpan(draft, 0, 7)).toBe('My reply\n\n> alpha')
+  })
+})
+
+describe('locateAppendedBlock', () => {
+  it('finds the appended quote at the end of the painted draft', () => {
+    expect(locateAppendedBlock('Note\n\n> a\n> b\n\n', '> a\n> b')).toEqual({ start: 6, block: '> a\n> b' })
+  })
+
+  it('accepts reference fences Desktop adds while hydrating chips, and tracks the painted text', () => {
+    const painted = 'See @file:`existing.md`\n\n> See @file:`notes.md`\n\n'
+    expect(locateAppendedBlock(painted, '> See @file:notes.md')).toEqual({
+      start: painted.indexOf('> See'),
+      block: '> See @file:`notes.md`'
     })
   })
 
-  it('preserves trailing newline when removing second of two quotes with no comment yet', () => {
-    const d1 = composeDraftWithQuote('', '> Point A')
-    const d2 = composeDraftWithQuote(d1, '> Point B')
-    expect(removeQuoteFromDraft(d2, '> Point B')).toEqual({
-      nextDraft: '> Point A\n\n',
-      removed: true
-    })
+  it('refuses when the draft does not end with the quote', () => {
+    expect(locateAppendedBlock('> other\n\n', '> a')).toBeNull()
   })
+})
 
-  it('never removes an identical paragraph the user typed before the quote', () => {
-    // Manual `> same` + note, then Quick Quote appends `> same`.
-    const draft = composeDraftWithQuote('> same\n\nmy note', '> same')
-    expect(draft).toBe('> same\n\nmy note\n\n> same\n\n')
-    expect(removeQuoteFromDraft(draft, '> same')).toEqual({ nextDraft: '> same\n\nmy note', removed: true })
-  })
-
-  it('never cuts a longer quote that merely starts with the removed one', () => {
-    const d1 = composeDraftWithQuote('', '> alpha\n> beta')
-    const d2 = composeDraftWithQuote(d1, '> alpha')
-    expect(findExactBlockOccurrences(d2, '> alpha')).toEqual([d2.lastIndexOf('> alpha')])
-    expect(removeQuoteFromDraft(d2, '> alpha')).toEqual({ nextDraft: '> alpha\n> beta\n\n', removed: true })
-    // Once the short quote is gone it is "not found" — the long block is safe.
-    expect(removeQuoteFromDraft('> alpha\n> beta\n\n', '> alpha')).toEqual({
-      nextDraft: '> alpha\n> beta\n\n',
-      removed: false
-    })
-  })
-
-  it('targets occurrences from the end so duplicate quotes map to the right copy', () => {
-    const draft = '> dup\n\nbetween\n\n> dup\n\n'
-    expect(removeQuoteFromDraft(draft, '> dup', 0).nextDraft).toBe('> dup\n\nbetween')
-    expect(removeQuoteFromDraft(draft, '> dup', 1).nextDraft).toBe('between\n\n> dup\n\n')
-    expect(removeQuoteFromDraft(draft, '> dup', 2).removed).toBe(false)
-  })
-
-  it('reports removed=false when quote is no longer in draft', () => {
-    expect(removeQuoteFromDraft('completely different text', '> Point A')).toEqual({
-      nextDraft: 'completely different text',
-      removed: false
-    })
+describe('diffDrafts', () => {
+  it('returns the single changed region', () => {
+    expect(diffDrafts('abcXdef', 'abcYYdef')).toEqual({ start: 3, oldEnd: 4, newEnd: 5 })
+    expect(diffDrafts('same', 'same')).toBeNull()
   })
 })
 

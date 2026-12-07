@@ -536,6 +536,10 @@ describe('hermes-quickquote plugin end-to-end', () => {
     const removeButtons = screen.getAllByRole('button', { name: 'Remove quote: Lock' })
     expect(removeButtons).toHaveLength(2)
     removeButtons.forEach((b) => expect((b as HTMLButtonElement).disabled).toBe(true))
+    // …and says why.
+    const note = screen.getAllByText('This chat is open in two panes — close one to remove quotes here.')
+    expect(note).toHaveLength(2)
+    expect(removeButtons[0]!.getAttribute('aria-describedby')).toBe(note[0]!.id)
 
     __mockComposer.setDraft.mockClear()
     const { removeTrackedQuote, syncSessionQuotesWithDraft } = await import('../src/actions')
@@ -568,6 +572,121 @@ describe('hermes-quickquote plugin end-to-end', () => {
     await flushAsync(1100)
 
     expect($quotesBySession.get()['sess-main']).toBeUndefined()
+  })
+
+  it('Remove deletes the inserted quote, never an identical paragraph the user typed below it', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="dup-below" text="alpha and more" />)
+
+    await selectAndSettle(document.getElementById('dup-below')!.firstChild!, 0, 5)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> alpha\n\n')
+
+    // The user writes a reply and then their own `> alpha` paragraph.
+    __mockComposer.drafts.set('sess-main', '> alpha\n\nMy reply\n\n> alpha')
+    await flushAsync(1100)
+
+    await click(screen.getByRole('button', { name: 'Remove quote: alpha' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('My reply\n\n> alpha')
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+  })
+
+  it('Remove of a short markdown quote never cuts a matching line inside a later XML quote', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="xml-mix" text="alpha" />)
+
+    await selectAndSettle(document.getElementById('xml-mix')!.firstChild!, 0, 5)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+
+    // A second quote (XML style, fenced code) that contains `> alpha` on its own line.
+    const xml = '<quote>\n```\n\n> alpha\n\n```\n</quote>'
+    const { recordQuoteForSession } = await import('../src/state')
+    const before = __mockComposer.drafts.get('sess-main')!
+    const after = `${before}${xml}\n\n`
+    __mockComposer.drafts.set('sess-main', after)
+    act(() => {
+      recordQuoteForSession('sess-main', {
+        rawText: '> alpha',
+        isCode: true,
+        codeLanguage: null,
+        before,
+        after,
+        span: { start: before.length, block: xml }
+      })
+    })
+
+    const [first] = $quotesBySession.get()['sess-main']!
+    const { removeTrackedQuote } = await import('../src/actions')
+    await act(async () => {
+      expect(await removeTrackedQuote('sess-main', first!)).toBe(true)
+    })
+    expect(__mockComposer.drafts.get('sess-main')).toBe(`${xml}\n\n`)
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+  })
+
+  it('keeps tracking a quote when the reply is typed directly under it', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="tight" text="Keep me tracked." />)
+
+    await selectAndSettle(document.getElementById('tight')!.firstChild!, 0, 7)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    __mockComposer.drafts.set('sess-main', '> Keep me\nMy reply')
+    await flushAsync(1100)
+
+    expect($quotesBySession.get()['sess-main']).toHaveLength(1)
+    await click(screen.getByRole('button', { name: 'Remove quote: Keep me' }))
+    expect(__mockComposer.drafts.get('sess-main')).toBe('My reply')
+  })
+
+  it('drops (never guesses) a quote the user edited, leaving the draft untouched', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(<MainSurface h={h} replyId="edited" text="Original excerpt here." />)
+
+    await selectAndSettle(document.getElementById('edited')!.firstChild!, 0, 8)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    __mockComposer.drafts.set('sess-main', '> Original, reworded by me\n\n')
+    await flushAsync(1100)
+
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> Original, reworded by me\n\n')
+  })
+
+  it('quotes into a popped-out composer (host re-parented to document.body)', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    const top = h.composerTop()
+
+    // Desktop: the transcript keeps `data-chat-surface` + `data-composer-surface-id`, while the
+    // floating composer host moves to <body> stamped with `data-composer-owner` and
+    // `data-floating-composer-target` (floating-surface.tsx).
+    const floatingHost = document.createElement('div')
+    floatingHost.setAttribute('data-composer-owner', 'surface-1')
+    floatingHost.setAttribute('data-floating-composer-target', 'main')
+    document.body.appendChild(floatingHost)
+
+    render(
+      <div data-chat-surface="" data-composer-surface-id="surface-1" data-composer-target="main">
+        <div data-role="assistant">
+          <p id="floating-reply">Floating composers still quote.</p>
+        </div>
+      </div>
+    )
+    render(
+      <MockComposerSessionProvider value={{ sessionId: 'sess-float', storedSessionId: 'sess-float' }}>
+        {top.render!()}
+      </MockComposerSessionProvider>,
+      { container: floatingHost }
+    )
+
+    await selectAndSettle(document.getElementById('floating-reply')!.firstChild!, 0, 8)
+    expect($activeSelection.get()?.ownerKey).toBe('sess-float')
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    expect(__mockComposer.drafts.get('sess-float')).toBe('> Floating\n\n')
+    floatingHost.remove()
   })
 
   it('never elects a hidden keep-alive composer as popover host', () => {

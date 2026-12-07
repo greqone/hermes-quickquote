@@ -7,7 +7,7 @@ import {
 } from "@hermes/plugin-sdk";
 
 // src/actions.ts
-import { haptic, host as host3, writeClipboardText } from "@hermes/plugin-sdk";
+import { haptic, writeClipboardText } from "@hermes/plugin-sdk";
 
 // src/composer-bridge.ts
 import { host } from "@hermes/plugin-sdk";
@@ -125,64 +125,83 @@ function composeDraftParts(existingDraft, quoteBlock) {
 
 ` };
 }
-function isParagraphBounded(draft, start, end) {
-  if (start > 0 && draft[start - 1] !== "\n") return false;
-  if (end < draft.length && draft[end] !== "\n") return false;
-  const head = draft.slice(0, start);
-  const tail = draft.slice(end);
-  const headOk = head.trim() === "" || /\n[ \t]*\n$/.test(head);
-  const tailOk = tail.trim() === "" || /^\n[ \t]*\n/.test(tail);
-  return headOk && tailOk;
+function composeDraftWithQuote(existingDraft, quoteBlock) {
+  return composeDraftParts(existingDraft, quoteBlock).draft;
 }
-function findExactBlockOccurrences(draft, quoteBlock) {
-  const block = quoteBlock.trim();
-  if (!block || !draft) return [];
-  const hits = [];
-  let from = 0;
-  while (from <= draft.length - block.length) {
-    const idx = draft.indexOf(block, from);
-    if (idx === -1) break;
-    const end = idx + block.length;
-    if (isParagraphBounded(draft, idx, end)) {
-      hits.push(idx);
-      from = end;
-    } else {
-      from = idx + 1;
-    }
-  }
-  return hits;
+function diffDrafts(prev, next) {
+  if (prev === next) return null;
+  const max = Math.min(prev.length, next.length);
+  let p = 0;
+  while (p < max && prev.charCodeAt(p) === next.charCodeAt(p)) p += 1;
+  let s = 0;
+  while (s < max - p && prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)) s += 1;
+  return { start: p, oldEnd: prev.length - s, newEnd: next.length - s };
 }
-function removeQuoteFromDraft(draft, quoteBlock, fromEnd = 0) {
-  const block = quoteBlock.trim();
-  if (!block || !draft || fromEnd < 0) {
-    return { nextDraft: draft, removed: false };
+function isLineBoundedAt(draft, start, block) {
+  const end = start + block.length;
+  if (start < 0 || end > draft.length || draft.slice(start, end) !== block) return false;
+  return (start === 0 || draft[start - 1] === "\n") && (end === draft.length || draft[end] === "\n");
+}
+function overlaps(aStart, aLen, bStart, bLen) {
+  return aStart < bStart + bLen && bStart < aStart + aLen;
+}
+function reconcileSpans(prev, next, spans, claimed = []) {
+  const edit = diffDrafts(prev, next);
+  const result = spans.map((span) => {
+    if (!edit) return span.start;
+    const end = span.start + span.block.length;
+    if (end <= edit.start) return span.start;
+    if (span.start >= edit.oldEnd) return span.start + (edit.newEnd - edit.oldEnd);
+    return null;
+  });
+  if (edit) {
+    spans.forEach((span, i) => {
+      if (result[i] !== null) return;
+      const len = span.block.length;
+      const lo = Math.max(0, edit.start - len);
+      const hi = Math.min(next.length, edit.newEnd + len);
+      const candidates = [];
+      let from = lo;
+      for (; ; ) {
+        const idx = next.indexOf(span.block, from);
+        if (idx === -1 || idx + len > hi) break;
+        const taken = result.some((other, j) => j !== i && other !== null && overlaps(idx, len, other, spans[j].block.length)) || claimed.some((c) => overlaps(idx, len, c.start, c.block.length));
+        if (!taken && isLineBoundedAt(next, idx, span.block)) candidates.push(idx);
+        from = idx + 1;
+      }
+      result[i] = candidates.length === 1 ? candidates[0] : null;
+    });
   }
-  const hits = findExactBlockOccurrences(draft, block);
-  const targetIdx = hits[hits.length - 1 - fromEnd];
-  if (targetIdx === void 0) {
-    return { nextDraft: draft, removed: false };
-  }
-  const before = draft.slice(0, targetIdx);
-  const after = draft.slice(targetIdx + block.length);
+  return result.map((start, i) => start !== null && isLineBoundedAt(next, start, spans[i].block) ? start : null);
+}
+function removeSpan(draft, start, length) {
+  const before = draft.slice(0, start);
+  const after = draft.slice(start + length);
   const beforeClean = before.trim() === "" ? "" : before.replace(/\n\s*$/, "");
   const afterClean = after.trim() === "" ? "" : after.replace(/^\s*\n/, "");
-  let combined;
-  if (!beforeClean && !afterClean) {
-    combined = "";
-  } else if (!beforeClean) {
-    combined = afterClean;
-  } else if (!afterClean) {
+  if (!beforeClean) return afterClean;
+  if (!afterClean) {
     const lastLine = beforeClean.slice(beforeClean.lastIndexOf("\n") + 1);
     const endsOnQuote = lastLine.trimStart().startsWith(">") || lastLine.trimEnd().endsWith("</quote>");
-    combined = endsOnQuote ? `${beforeClean}
+    return endsOnQuote ? `${beforeClean}
 
 ` : beforeClean;
-  } else {
-    combined = `${beforeClean}
+  }
+  return `${beforeClean}
 
 ${afterClean}`;
-  }
-  return { nextDraft: combined, removed: true };
+}
+function withoutRefFences(text) {
+  return text.replace(/[`"']/g, "");
+}
+function locateAppendedBlock(readback, block) {
+  const trimmed = readback.replace(/\s+$/, "");
+  const lineCount = block.split("\n").length;
+  const lines = trimmed.split("\n");
+  if (lines.length < lineCount) return null;
+  const candidate = lines.slice(-lineCount).join("\n");
+  if (candidate !== block && withoutRefFences(candidate) !== withoutRefFences(block)) return null;
+  return { start: trimmed.length - candidate.length, block: candidate };
 }
 function createQuotePreview(raw, maxChars = PREVIEW_MAX_CHARS) {
   const { text } = normalizeQuotedText(raw);
@@ -219,84 +238,41 @@ function enqueueComposerOp(queueKey, task) {
   sessionQueues.set(queueKey, cleanup);
   return resultPromise;
 }
-async function insertQuoteIntoComposer(composerAddress, formattedBlock) {
+async function readComposerDraft(address) {
+  const getDraft = host.composer?.getDraft;
+  if (typeof getDraft !== "function") return null;
+  try {
+    return await getDraft(address);
+  } catch {
+    return null;
+  }
+}
+async function writeComposerDraft(address, text) {
   const composer = host.composer;
+  if (!composer || typeof composer.setDraft !== "function") return null;
+  try {
+    if (!await composer.setDraft(address, text)) return null;
+  } catch {
+    return null;
+  }
+  const readback = await readComposerDraft(address);
+  return readback ?? text;
+}
+function focusComposer(address) {
+  try {
+    host.composer?.focus?.(address);
+  } catch {
+  }
+}
+async function appendQuoteToComposer(address, formattedBlock) {
   const block = formattedBlock.trim();
-  if (!composer || !block || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
-    return { ok: false, trackedBlock: null };
-  }
-  try {
-    const current = await composer.getDraft(composerAddress);
-    if (current === null) {
-      return { ok: false, trackedBlock: null };
-    }
-    const { prefix, draft } = composeDraftParts(current, block);
-    const wrote = await composer.setDraft(composerAddress, draft);
-    if (!wrote) {
-      return { ok: false, trackedBlock: null };
-    }
-    let trackedBlock = block;
-    try {
-      const readback = await composer.getDraft(composerAddress);
-      if (readback !== null && readback !== draft && readback.startsWith(prefix)) {
-        const canonical = readback.slice(prefix.length).trim();
-        if (canonical) trackedBlock = canonical;
-      }
-    } catch {
-    }
-    composer.focus?.(composerAddress);
-    return { ok: true, trackedBlock };
-  } catch {
-    return { ok: false, trackedBlock: null };
-  }
-}
-async function removeQuoteFromComposer(composerAddress, formattedBlock, fromEnd = 0) {
-  const composer = host.composer;
-  if (!composer || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
-    return "failed";
-  }
-  const targetAddress = composerAddress ?? null;
-  try {
-    const current = await composer.getDraft(targetAddress);
-    if (current === null) return "failed";
-    const { nextDraft, removed } = removeQuoteFromDraft(current, formattedBlock, fromEnd);
-    if (!removed) return "not_found";
-    const ok = await composer.setDraft(targetAddress, nextDraft);
-    if (!ok) return "failed";
-    composer.focus?.(targetAddress);
-    return "removed";
-  } catch {
-    return "failed";
-  }
-}
-async function clearQuotesFromComposer(composerAddress, formattedBlocks) {
-  const composer = host.composer;
-  if (!composer || formattedBlocks.length === 0 || typeof composer.getDraft !== "function" || typeof composer.setDraft !== "function") {
-    return "failed";
-  }
-  const targetAddress = composerAddress ?? null;
-  try {
-    const current = await composer.getDraft(targetAddress);
-    if (current === null) return "failed";
-    let working = current;
-    let anyRemoved = false;
-    for (let i = formattedBlocks.length - 1; i >= 0; i -= 1) {
-      const block = formattedBlocks[i];
-      if (!block) continue;
-      const res = removeQuoteFromDraft(working, block);
-      if (res.removed) {
-        working = res.nextDraft;
-        anyRemoved = true;
-      }
-    }
-    if (!anyRemoved) return "not_found";
-    const ok = await composer.setDraft(targetAddress, working);
-    if (!ok) return "failed";
-    composer.focus?.(targetAddress);
-    return "removed";
-  } catch {
-    return "failed";
-  }
+  if (!block) return null;
+  const before = await readComposerDraft(address);
+  if (before === null) return null;
+  const after = await writeComposerDraft(address, composeDraftWithQuote(before, block));
+  if (after === null) return null;
+  focusComposer(address);
+  return { before, after, span: locateAppendedBlock(after, block) };
 }
 
 // src/selection.ts
@@ -511,6 +487,7 @@ function captureValidSelection(selection, scope, viewport = {
     role: startMsg.role,
     sessionTarget,
     composerTarget,
+    surfaceId: startSurface.getAttribute("data-composer-surface-id") || null,
     isCode,
     codeLanguage,
     anchor,
@@ -552,6 +529,14 @@ function surfaceTarget(surface) {
     return null;
   }
 }
+function surfaceIdOf(surface) {
+  try {
+    return surface.getSurfaceId();
+  } catch {
+    return null;
+  }
+}
+var trackedDrafts = /* @__PURE__ */ new Map();
 var $settings = atom({ ...DEFAULT_SETTINGS });
 var $activeSelection = atom(null);
 var $quotesBySession = atom({});
@@ -703,7 +688,9 @@ function resolveDestinationForSelection(selection) {
   }
   const target = selection.composerTarget;
   if (!target) return null;
-  const candidates = Array.from(mountedSurfaces.values()).filter((s) => surfaceTarget(s) === target);
+  const all = Array.from(mountedSurfaces.values());
+  const bySurface = selection.surfaceId ? all.filter((s) => surfaceIdOf(s) === selection.surfaceId) : [];
+  const candidates = bySurface.length > 0 ? bySurface : all.filter((s) => surfaceTarget(s) === target);
   const visible = candidates.filter(surfaceVisible);
   const surface = visible.length === 1 ? visible[0] : candidates.length === 1 ? candidates[0] : void 0;
   if (!surface) return null;
@@ -754,92 +741,105 @@ function resolveFocusedDestination() {
     ambiguous: false
   };
 }
+function keyOf(stripKeyOrSessionId) {
+  return stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+}
+function setSessionEntries(key, list) {
+  const currentMap = $quotesBySession.get();
+  const nextMap = { ...currentMap };
+  if (list.length === 0) {
+    delete nextMap[key];
+    trackedDrafts.delete(key);
+  } else {
+    nextMap[key] = list;
+  }
+  $quotesBySession.set(nextMap);
+}
+function followDraft(key, draft, claimed = []) {
+  const list = $quotesBySession.get()[key] ?? [];
+  const prev = trackedDrafts.get(key);
+  if (list.length === 0 || prev === void 0) {
+    trackedDrafts.set(key, draft);
+    return list;
+  }
+  const starts = reconcileSpans(
+    prev,
+    draft,
+    list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
+    claimed
+  );
+  const next = [];
+  list.forEach((entry, i) => {
+    const start = starts[i];
+    if (start === null || start === void 0) return;
+    next.push(start === entry.start ? entry : { ...entry, start });
+  });
+  trackedDrafts.set(key, draft);
+  const changed = next.length !== list.length || next.some((entry, i) => entry !== list[i]);
+  if (changed) setSessionEntries(key, next);
+  return next;
+}
 function recordQuoteForSession(stripKeyOrSessionId, payload) {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const key = keyOf(stripKeyOrSessionId);
+  followDraft(key, payload.before);
+  const existing = followDraft(key, payload.after, [payload.span]);
   const preview = createQuotePreview(payload.rawText);
   entryCounter += 1;
   const entry = {
     id: `qq-${Date.now()}-${entryCounter}`,
     rawText: payload.rawText,
-    formattedBlock: payload.formattedBlock,
+    formattedBlock: payload.span.block,
     preview: preview.singleLine,
     lineCount: preview.lineCount,
     isCode: payload.isCode,
     codeLanguage: payload.codeLanguage,
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    start: payload.span.start
   };
   const currentMap = $quotesBySession.get();
-  const existing = currentMap[key] ?? [];
-  const nextList = [...existing, entry].slice(-MAX_QUOTES_PER_SESSION);
-  const nextMap = { ...currentMap, [key]: nextList };
+  const nextMap = {
+    ...currentMap,
+    [key]: [...existing, entry].slice(-MAX_QUOTES_PER_SESSION)
+  };
+  trackedDrafts.set(key, payload.after);
   const keys = Object.keys(nextMap);
   if (keys.length > MAX_TRACKED_SESSIONS) {
     const oldestKey = keys.find((k) => k !== key);
     if (oldestKey) {
       delete nextMap[oldestKey];
+      trackedDrafts.delete(oldestKey);
     }
   }
   $quotesBySession.set(nextMap);
   return entry;
 }
-function dropQuoteEntry(stripKeyOrSessionId, entryId) {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
-  const currentMap = $quotesBySession.get();
-  const list = currentMap[key];
-  if (!list || list.length === 0) return;
-  const filtered = list.filter((item) => item.id !== entryId);
-  const nextMap = { ...currentMap };
-  if (filtered.length === 0) {
-    delete nextMap[key];
-  } else {
-    nextMap[key] = filtered;
-  }
-  $quotesBySession.set(nextMap);
-}
 function clearSessionQuotes(stripKeyOrSessionId) {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
-  const currentMap = $quotesBySession.get();
-  if (!(key in currentMap)) return;
-  const nextMap = { ...currentMap };
-  delete nextMap[key];
-  $quotesBySession.set(nextMap);
+  const key = keyOf(stripKeyOrSessionId);
+  trackedDrafts.delete(key);
+  if (!(key in $quotesBySession.get())) return;
+  setSessionEntries(key, []);
 }
-function pruneQuotesNotInDraft(stripKeyOrSessionId, liveDraft) {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
-  const currentMap = $quotesBySession.get();
-  const list = currentMap[key];
-  if (!list || list.length === 0) return;
+function syncTrackedQuotes(stripKeyOrSessionId, liveDraft) {
+  const key = keyOf(stripKeyOrSessionId);
+  const list = $quotesBySession.get()[key];
+  if (!list || list.length === 0) return [];
   if (liveDraft.trim().length === 0) {
     clearSessionQuotes(key);
-    return;
+    return [];
   }
-  const availableByBlock = /* @__PURE__ */ new Map();
-  const remaining = [];
-  for (const item of list) {
-    const block = item.formattedBlock.trim();
-    let avail = availableByBlock.get(block);
-    if (avail === void 0) {
-      avail = findExactBlockOccurrences(liveDraft, block).length;
-    }
-    if (avail > 0) {
-      remaining.push(item);
-      availableByBlock.set(block, avail - 1);
-    }
-  }
-  if (remaining.length === list.length) return;
-  const nextMap = { ...currentMap };
-  if (remaining.length === 0) {
-    delete nextMap[key];
-  } else {
-    nextMap[key] = remaining;
-  }
-  $quotesBySession.set(nextMap);
+  return followDraft(key, liveDraft);
+}
+function commitTrackedDraft(stripKeyOrSessionId, draft, survivors) {
+  const key = keyOf(stripKeyOrSessionId);
+  setSessionEntries(key, survivors);
+  if (survivors.length > 0) trackedDrafts.set(key, draft);
 }
 function resetAllState() {
   bumpPluginGeneration();
   boundStorage = null;
   lastCapturedSnapshot = null;
   mountedSurfaces.clear();
+  trackedDrafts.clear();
   $activeSelection.set(null);
   $quotesBySession.set({});
   $popoverHostToken.set(null);
@@ -892,16 +892,22 @@ async function quoteSelection(explicit) {
     if (!dest) {
       return false;
     }
-    const result = await insertQuoteIntoComposer(dest.composerAddress, formattedBlock);
-    if (!result.ok || !result.trackedBlock || gen !== getPluginGeneration()) {
+    const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock);
+    if (!result || gen !== getPluginGeneration()) {
       return false;
     }
-    recordQuoteForSession(dest.stripKey, {
-      rawText: selection.text,
-      formattedBlock: result.trackedBlock,
-      isCode: selection.isCode,
-      codeLanguage: selection.codeLanguage
-    });
+    if (result.span) {
+      recordQuoteForSession(dest.stripKey, {
+        rawText: selection.text,
+        isCode: selection.isCode,
+        codeLanguage: selection.codeLanguage,
+        before: result.before,
+        after: result.after,
+        span: result.span
+      });
+    } else {
+      syncTrackedQuotes(dest.stripKey, result.after);
+    }
     clearRememberedSelection();
     const currentActive = $activeSelection.get();
     if (!currentActive || currentActive.selectionKey === selection.selectionKey) {
@@ -954,71 +960,67 @@ async function copySelectionAsQuote(explicit) {
     return false;
   }
 }
+function tapHaptic() {
+  try {
+    haptic?.("tap");
+  } catch {
+  }
+}
+function stripKeyOf(stripKeyOrSessionId) {
+  return stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+}
 async function removeTrackedQuote(stripKeyOrSessionId, entry, composerAddress) {
   const gen = getPluginGeneration();
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const key = stripKeyOf(stripKeyOrSessionId);
   const address = composerAddress ?? composerAddressFromStripKey(key);
   return enqueueComposerOp(key, async () => {
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false;
-    const list = $quotesBySession.get()[key] ?? [];
-    const entryIndex = list.findIndex((item) => item.id === entry.id);
-    if (entryIndex === -1) return false;
-    let fromEnd = 0;
-    for (let i = entryIndex + 1; i < list.length; i += 1) {
-      if (list[i]?.formattedBlock === entry.formattedBlock) {
-        fromEnd += 1;
-      }
-    }
-    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, fromEnd);
-    if (gen !== getPluginGeneration()) return false;
-    if (outcome === "failed") {
-      return false;
-    }
-    dropQuoteEntry(key, entry.id);
-    if (outcome === "removed") {
-      try {
-        haptic?.("tap");
-      } catch {
-      }
-    }
+    const draft = await readComposerDraft(address);
+    if (draft === null || gen !== getPluginGeneration()) return false;
+    const survivors = syncTrackedQuotes(key, draft);
+    const target = survivors.find((item) => item.id === entry.id);
+    if (!target) return true;
+    const after = await writeComposerDraft(address, removeSpan(draft, target.start, target.formattedBlock.length));
+    if (after === null || gen !== getPluginGeneration()) return false;
+    commitTrackedDraft(
+      key,
+      draft,
+      survivors.filter((item) => item.id !== entry.id)
+    );
+    syncTrackedQuotes(key, after);
+    focusComposer(address);
+    tapHaptic();
     return true;
   });
 }
 async function clearTrackedQuotes(stripKeyOrSessionId, composerAddress) {
   const gen = getPluginGeneration();
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const key = stripKeyOf(stripKeyOrSessionId);
   const address = composerAddress ?? composerAddressFromStripKey(key);
   return enqueueComposerOp(key, async () => {
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false;
-    const existing = $quotesBySession.get()[key] ?? [];
-    if (existing.length === 0) return false;
-    const outcome = await clearQuotesFromComposer(
-      address,
-      existing.map((entry) => entry.formattedBlock)
-    );
-    if (gen !== getPluginGeneration()) return false;
-    if (outcome === "failed") {
-      return false;
+    if (($quotesBySession.get()[key] ?? []).length === 0) return false;
+    const draft = await readComposerDraft(address);
+    if (draft === null || gen !== getPluginGeneration()) return false;
+    const survivors = syncTrackedQuotes(key, draft);
+    if (survivors.length === 0) return true;
+    let next = draft;
+    for (const item of [...survivors].sort((x, y) => y.start - x.start)) {
+      next = removeSpan(next, item.start, item.formattedBlock.length);
     }
+    const after = await writeComposerDraft(address, next);
+    if (after === null || gen !== getPluginGeneration()) return false;
     clearSessionQuotes(key);
-    if (outcome === "removed") {
-      try {
-        haptic?.("tap");
-      } catch {
-      }
-    }
+    focusComposer(address);
+    tapHaptic();
     return true;
   });
 }
 async function syncSessionQuotesWithDraft(stripKeyOrSessionId, composerAddress) {
   const gen = getPluginGeneration();
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId);
+  const key = stripKeyOf(stripKeyOrSessionId);
   const existing = $quotesBySession.get()[key];
   if (!existing || existing.length === 0) {
-    return;
-  }
-  const getDraft = host3.composer?.getDraft;
-  if (typeof getDraft !== "function") {
     return;
   }
   const address = composerAddress ?? composerAddressFromStripKey(key);
@@ -1026,15 +1028,9 @@ async function syncSessionQuotesWithDraft(stripKeyOrSessionId, composerAddress) 
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return;
     const current = $quotesBySession.get()[key];
     if (!current || current.length === 0) return;
-    try {
-      const draft = await getDraft(address);
-      if (gen !== getPluginGeneration()) return;
-      if (draft === null) {
-        return;
-      }
-      pruneQuotesNotInDraft(key, draft);
-    } catch {
-    }
+    const draft = await readComposerDraft(address);
+    if (draft === null || gen !== getPluginGeneration()) return;
+    syncTrackedQuotes(key, draft);
   });
 }
 async function syncAllTrackedSessions() {
@@ -1069,6 +1065,7 @@ var EN_MESSAGES = {
   "strip.count": (n) => n === 1 ? "1 quote" : `${n} quotes`,
   "strip.lines": (n) => n === 1 ? "1 line" : `${n} lines`,
   "strip.code": "code",
+  "strip.locked": "This chat is open in two panes \u2014 close one to remove quotes here.",
   "palette.quoteSelection": "Quick Quote: Quote selected text",
   "palette.copySelection": "Quick Quote: Copy selected text as quote",
   "palette.clearQuotes": "Quick Quote: Clear quoted excerpts in composer",
@@ -1106,6 +1103,7 @@ var PL_MESSAGES = {
   "strip.count": (n) => formatPolishCount(n, "cytat", "cytaty", "cytat\xF3w"),
   "strip.lines": (n) => formatPolishCount(n, "linia", "linie", "linii"),
   "strip.code": "kod",
+  "strip.locked": "Ten czat jest otwarty w dw\xF3ch panelach \u2014 zamknij jeden, aby usuwa\u0107 tu cytaty.",
   "palette.quoteSelection": "Quick Quote: Cytuj zaznaczony tekst",
   "palette.copySelection": "Quick Quote: Kopiuj zaznaczony tekst jako cytat",
   "palette.clearQuotes": "Quick Quote: Wyczy\u015B\u0107 cytaty w polu tekstowym",
@@ -1213,6 +1211,7 @@ function QuickQuotePopover() {
     };
   }, []);
   useEffect(() => {
+    if (selectionKey === null) return;
     setCopied(false);
     return () => {
       if (copiedTimerRef.current !== null && typeof window !== "undefined") {
@@ -1259,6 +1258,7 @@ function QuickQuotePopover() {
         style: { position: "fixed", left: 0, top: 0, width: 0, height: 0, pointerEvents: "none", visibility: "hidden" }
       }
     ),
+    /* @__PURE__ */ jsx2("span", { "aria-live": "polite", className: "sr-only", role: "status", children: copied ? t("action.copied") : "" }),
     selection ? /* @__PURE__ */ jsxs2(
       Popover,
       {
@@ -1284,13 +1284,13 @@ function QuickQuotePopover() {
               }
             }
           ) }),
-          /* @__PURE__ */ jsxs2(
+          /* @__PURE__ */ jsx2(
             PopoverContent,
             {
               align: "center",
               "aria-label": t("popover.ariaLabel"),
               arrowPadding: 14,
-              className: "w-auto min-w-0 rounded-full p-1 shadow-nous motion-reduce:animate-none motion-reduce:transition-none",
+              className: "w-auto min-w-0 p-1 shadow-nous motion-reduce:animate-none motion-reduce:transition-none",
               collisionPadding: 12,
               "data-quickquote-ui": "popover",
               onCloseAutoFocus: (event) => event.preventDefault(),
@@ -1301,47 +1301,41 @@ function QuickQuotePopover() {
               side: selection.anchor.preferredSide,
               sideOffset: 8,
               updatePositionStrategy: "always",
-              children: [
-                /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-0.5", "data-quickquote-ui": "actions", children: [
-                  /* @__PURE__ */ jsxs2(
-                    Button,
-                    {
-                      "aria-label": t("action.quoteSelection"),
-                      className: "h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover)",
-                      "data-quickquote-action": "quote",
-                      onClick: handleQuote,
-                      onMouseDown: (event) => event.preventDefault(),
-                      size: "xs",
-                      type: "button",
-                      variant: "ghost",
-                      children: [
-                        /* @__PURE__ */ jsx2(QuoteMarkIcon, { className: "text-(--ui-accent)" }),
-                        /* @__PURE__ */ jsx2("span", { children: t("action.quote") }),
-                        /* @__PURE__ */ jsx2(KbdGroup, { "aria-hidden": "true", className: "ml-0.5 opacity-80", keys: shortcutKeys, size: "sm" })
-                      ]
-                    }
-                  ),
-                  /* @__PURE__ */ jsx2("span", { "aria-hidden": "true", className: "mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)" }),
-                  /* @__PURE__ */ jsx2(Tip, { label: copyLabel, side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsx2(
-                    Button,
-                    {
-                      "aria-label": copyLabel,
-                      className: cn2(
-                        "size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground",
-                        copied && "text-(--ui-green)"
-                      ),
-                      "data-quickquote-action": "copy",
-                      onClick: handleCopy,
-                      onMouseDown: (event) => event.preventDefault(),
-                      size: "icon-xs",
-                      type: "button",
-                      variant: "ghost",
-                      children: copied ? /* @__PURE__ */ jsx2(CheckIcon, { className: "size-3.5" }) : /* @__PURE__ */ jsx2(CopyIcon, { className: "size-3.5" })
-                    }
-                  ) })
-                ] }),
-                /* @__PURE__ */ jsx2("span", { "aria-live": "polite", className: "sr-only", role: "status", children: copied ? t("action.copied") : "" })
-              ]
+              children: /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-0.5", "data-quickquote-ui": "actions", children: [
+                /* @__PURE__ */ jsxs2(
+                  Button,
+                  {
+                    "aria-label": t("action.quoteSelection"),
+                    className: "text-(--ui-text-primary)",
+                    "data-quickquote-action": "quote",
+                    onClick: handleQuote,
+                    onMouseDown: (event) => event.preventDefault(),
+                    size: "sm",
+                    type: "button",
+                    variant: "ghost",
+                    children: [
+                      /* @__PURE__ */ jsx2(QuoteMarkIcon, { className: "text-(--ui-accent)" }),
+                      /* @__PURE__ */ jsx2("span", { children: t("action.quote") }),
+                      /* @__PURE__ */ jsx2(KbdGroup, { "aria-hidden": "true", className: "ml-0.5 opacity-80", keys: shortcutKeys, size: "sm" })
+                    ]
+                  }
+                ),
+                /* @__PURE__ */ jsx2("span", { "aria-hidden": "true", className: "mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)" }),
+                /* @__PURE__ */ jsx2(Tip, { label: copyLabel, side: selection.anchor.preferredSide, children: /* @__PURE__ */ jsx2(
+                  Button,
+                  {
+                    "aria-label": copyLabel,
+                    className: cn2(copied && "text-(--ui-green)"),
+                    "data-quickquote-action": "copy",
+                    onClick: handleCopy,
+                    onMouseDown: (event) => event.preventDefault(),
+                    size: "icon-xs",
+                    type: "button",
+                    variant: "ghost",
+                    children: copied ? /* @__PURE__ */ jsx2(CheckIcon, { className: "size-3.5" }) : /* @__PURE__ */ jsx2(CopyIcon, { className: "size-3.5" })
+                  }
+                ) })
+              ] })
             }
           )
         ]
@@ -1359,6 +1353,7 @@ function tipPreview(raw) {
   return flat.length > TIP_PREVIEW_MAX ? `${flat.slice(0, TIP_PREVIEW_MAX - 1)}\u2026` : flat;
 }
 function QuoteStripRow({
+  describedBy,
   disabled,
   entry,
   onRemove,
@@ -1376,7 +1371,8 @@ function QuoteStripRow({
       Button2,
       {
         "aria-label": t("action.removeQuoteNamed", entry.preview),
-        className: "shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground",
+        "aria-describedby": describedBy,
+        className: "shrink-0 text-(--ui-text-tertiary)",
         "data-quickquote-action": "remove-quote",
         disabled,
         onClick: () => onRemove(entry),
@@ -1387,6 +1383,12 @@ function QuoteStripRow({
       }
     )
   ] });
+}
+function composerSurfaceIdOf(el) {
+  return el?.closest("[data-composer-owner]")?.getAttribute("data-composer-owner") ?? el?.closest("[data-composer-surface-id]")?.getAttribute("data-composer-surface-id") ?? null;
+}
+function composerTargetOf(el) {
+  return el?.closest("[data-floating-composer-target]")?.getAttribute("data-floating-composer-target") ?? el?.closest("[data-composer-target]")?.getAttribute("data-composer-target") ?? null;
 }
 function isMarkerVisible(el) {
   if (!el || !el.isConnected) return false;
@@ -1406,8 +1408,10 @@ function ComposerQuoteSurface() {
   useLayoutEffect2(() => {
     registerComposerSurface({
       token: instanceToken,
-      // Read live: a popped-out composer is re-parented, so cache nothing.
-      getComposerTarget: () => markerRef.current?.closest("[data-composer-target]")?.getAttribute("data-composer-target") ?? null,
+      // Read live: a popped-out composer is re-parented under `document.body`
+      // (Desktop floating-surface.tsx), so cache nothing.
+      getSurfaceId: () => composerSurfaceIdOf(markerRef.current),
+      getComposerTarget: () => composerTargetOf(markerRef.current),
       sessionId: session.sessionId,
       storedSessionId: session.storedSessionId,
       isVisible: () => isMarkerVisible(markerRef.current)
@@ -1420,6 +1424,7 @@ function ComposerQuoteSurface() {
   const entries = quotesBySession[stripKey] ?? [];
   const showStrip = settings.showComposerStrip && entries.length > 0;
   const locked = isStripKeyAmbiguous(stripKey);
+  const lockedNoteId = `${instanceToken}-locked`;
   return /* @__PURE__ */ jsxs3(Fragment2, { children: [
     /* @__PURE__ */ jsx3("span", { "data-quickquote-ui": "surface-marker", hidden: true, ref: markerRef }),
     popoverHostToken === instanceToken ? /* @__PURE__ */ jsx3(QuickQuotePopover, {}) : null,
@@ -1443,7 +1448,8 @@ function ComposerQuoteSurface() {
             entries.length > 1 ? /* @__PURE__ */ jsx3(
               Button2,
               {
-                className: "h-6 shrink-0 rounded-md px-2 text-[0.68rem]",
+                "aria-describedby": locked ? lockedNoteId : void 0,
+                className: "shrink-0",
                 "data-quickquote-action": "clear-all",
                 disabled: locked,
                 onClick: () => void clearTrackedQuotes(stripKey, composerAddress),
@@ -1454,9 +1460,11 @@ function ComposerQuoteSurface() {
               }
             ) : null
           ] }),
+          locked ? /* @__PURE__ */ jsx3("p", { className: "text-[0.66rem] leading-4 text-(--ui-text-tertiary)", id: lockedNoteId, children: t("strip.locked") }) : null,
           /* @__PURE__ */ jsx3("div", { className: "flex max-h-32 min-w-0 flex-col gap-0.5 overflow-y-auto pb-0.5", children: entries.map((entry) => /* @__PURE__ */ jsx3(
             QuoteStripRow,
             {
+              describedBy: locked ? lockedNoteId : void 0,
               disabled: locked,
               entry,
               onRemove: (item) => void removeTrackedQuote(stripKey, item, composerAddress),

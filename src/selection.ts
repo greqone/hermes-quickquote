@@ -13,6 +13,8 @@ export interface CapturedSelection {
   readonly role: 'assistant' | 'user'
   readonly sessionTarget: string | null
   readonly composerTarget: string | null
+  /** Desktop's id of the chat surface (ChatView) the selection is in, when it exposes one. */
+  readonly surfaceId: string | null
   readonly isCode: boolean
   readonly codeLanguage: string | null
   readonly anchor: SelectionAnchorRect
@@ -365,6 +367,7 @@ export function captureValidSelection(
     role: startMsg.role,
     sessionTarget,
     composerTarget,
+    surfaceId: startSurface.getAttribute('data-composer-surface-id') || null,
     isCode,
     codeLanguage,
     anchor,

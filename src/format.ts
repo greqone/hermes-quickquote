@@ -185,92 +185,131 @@ export function composeDraftWithQuote(existingDraft: string, quoteBlock: string)
   return composeDraftParts(existingDraft, quoteBlock).draft
 }
 
-/**
- * A quote is a paragraph: it starts and ends on line boundaries AND is
- * separated from its neighbours by a blank line (or the draft edge). This keeps
- * a short quote (`> alpha`) from matching the first line of a longer quoted
- * block (`> alpha\n> beta`) or a line the user typed inside another paragraph.
- */
-function isParagraphBounded(draft: string, start: number, end: number): boolean {
-  if (start > 0 && draft[start - 1] !== '\n') return false
-  if (end < draft.length && draft[end] !== '\n') return false
-  const head = draft.slice(0, start)
-  const tail = draft.slice(end)
-  const headOk = head.trim() === '' || /\n[ \t]*\n$/.test(head)
-  const tailOk = tail.trim() === '' || /^\n[ \t]*\n/.test(tail)
-  return headOk && tailOk
+/** One contiguous change between two draft snapshots (`[start, oldEnd)` became `[start, newEnd)`). */
+export interface DraftEdit {
+  readonly start: number
+  readonly oldEnd: number
+  readonly newEnd: number
+}
+
+/** Smallest single region that turns `prev` into `next` (common prefix + suffix), or null if equal. */
+export function diffDrafts(prev: string, next: string): DraftEdit | null {
+  if (prev === next) return null
+  const max = Math.min(prev.length, next.length)
+  let p = 0
+  while (p < max && prev.charCodeAt(p) === next.charCodeAt(p)) p += 1
+  let s = 0
+  while (s < max - p && prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)) s += 1
+  return { start: p, oldEnd: prev.length - s, newEnd: next.length - s }
+}
+
+/** `block` sits at `start` and occupies whole lines (its own line boundaries on both ends). */
+export function isLineBoundedAt(draft: string, start: number, block: string): boolean {
+  const end = start + block.length
+  if (start < 0 || end > draft.length || draft.slice(start, end) !== block) return false
+  return (start === 0 || draft[start - 1] === '\n') && (end === draft.length || draft[end] === '\n')
+}
+
+/** A quote the plugin inserted: its exact text and where it starts in the last known draft. */
+export interface TrackedSpan {
+  readonly start: number
+  readonly block: string
+}
+
+function overlaps(aStart: number, aLen: number, bStart: number, bLen: number): boolean {
+  return aStart < bStart + bLen && bStart < aStart + aLen
 }
 
 /**
- * Find every exact, paragraph-bounded occurrence of `quoteBlock` in `draft`,
- * in source order.
- */
-export function findExactBlockOccurrences(draft: string, quoteBlock: string): number[] {
-  const block = quoteBlock.trim()
-  if (!block || !draft) return []
-
-  const hits: number[] = []
-  let from = 0
-  while (from <= draft.length - block.length) {
-    const idx = draft.indexOf(block, from)
-    if (idx === -1) break
-    const end = idx + block.length
-    if (isParagraphBounded(draft, idx, end)) {
-      hits.push(idx)
-      from = end
-    } else {
-      from = idx + 1
-    }
-  }
-  return hits
-}
-
-/**
- * Remove one paragraph-bounded occurrence of `quoteBlock`, counted from the END
- * of the draft (`fromEnd = 0` → the last one).
+ * Follow tracked quote spans from one draft snapshot to the next.
  *
- * Quick Quote only ever appends, so the quotes it inserted are the trailing
- * occurrences of their text; identical paragraphs the user wrote earlier sit in
- * front of them and are never selected while tracked copies remain. Returns
- * `removed: false` (draft untouched) when that occurrence does not exist.
+ * Spans entirely before / after the edited region keep (or shift) their exact
+ * position — so an identical paragraph the user types elsewhere is never
+ * mistaken for the quote. A span the edit cut through is re-anchored only when
+ * exactly one intact, untracked copy sits in the edited window; otherwise it is
+ * reported lost (null). A span whose text or line boundaries changed (the user
+ * edited the quote) is lost too. `claimed` spans (e.g. a quote just appended)
+ * are never handed to another entry. Never guesses.
  */
-export function removeQuoteFromDraft(
-  draft: string,
-  quoteBlock: string,
-  fromEnd = 0
-): { nextDraft: string; removed: boolean } {
-  const block = quoteBlock.trim()
-  if (!block || !draft || fromEnd < 0) {
-    return { nextDraft: draft, removed: false }
+export function reconcileSpans(
+  prev: string,
+  next: string,
+  spans: readonly TrackedSpan[],
+  claimed: readonly TrackedSpan[] = []
+): Array<number | null> {
+  const edit = diffDrafts(prev, next)
+  const result: Array<number | null> = spans.map((span) => {
+    if (!edit) return span.start
+    const end = span.start + span.block.length
+    if (end <= edit.start) return span.start
+    if (span.start >= edit.oldEnd) return span.start + (edit.newEnd - edit.oldEnd)
+    return null
+  })
+
+  if (edit) {
+    spans.forEach((span, i) => {
+      if (result[i] !== null) return
+      const len = span.block.length
+      const lo = Math.max(0, edit.start - len)
+      const hi = Math.min(next.length, edit.newEnd + len)
+      const candidates: number[] = []
+      let from = lo
+      for (;;) {
+        const idx = next.indexOf(span.block, from)
+        if (idx === -1 || idx + len > hi) break
+        const taken =
+          result.some((other, j) => j !== i && other !== null && overlaps(idx, len, other, spans[j]!.block.length)) ||
+          claimed.some((c) => overlaps(idx, len, c.start, c.block.length))
+        if (!taken && isLineBoundedAt(next, idx, span.block)) candidates.push(idx)
+        from = idx + 1
+      }
+      result[i] = candidates.length === 1 ? candidates[0]! : null
+    })
   }
 
-  const hits = findExactBlockOccurrences(draft, block)
-  const targetIdx = hits[hits.length - 1 - fromEnd]
-  if (targetIdx === undefined) {
-    return { nextDraft: draft, removed: false }
-  }
+  return result.map((start, i) => (start !== null && isLineBoundedAt(next, start, spans[i]!.block) ? start : null))
+}
 
-  const before = draft.slice(0, targetIdx)
-  const after = draft.slice(targetIdx + block.length)
+/**
+ * Delete the quote occupying `[start, start + length)` and tidy the blank lines
+ * around it. Only whitespace next to the span is touched; user text is never cut.
+ */
+export function removeSpan(draft: string, start: number, length: number): string {
+  const before = draft.slice(0, start)
+  const after = draft.slice(start + length)
 
   const beforeClean = before.trim() === '' ? '' : before.replace(/\n\s*$/, '')
   const afterClean = after.trim() === '' ? '' : after.replace(/^\s*\n/, '')
 
-  let combined: string
-  if (!beforeClean && !afterClean) {
-    combined = ''
-  } else if (!beforeClean) {
-    combined = afterClean
-  } else if (!afterClean) {
+  if (!beforeClean) return afterClean
+  if (!afterClean) {
     // Still ending on a quote? Keep the blank line so the caret lands below it.
     const lastLine = beforeClean.slice(beforeClean.lastIndexOf('\n') + 1)
     const endsOnQuote = lastLine.trimStart().startsWith('>') || lastLine.trimEnd().endsWith('</quote>')
-    combined = endsOnQuote ? `${beforeClean}\n\n` : beforeClean
-  } else {
-    combined = `${beforeClean}\n\n${afterClean}`
+    return endsOnQuote ? `${beforeClean}\n\n` : beforeClean
   }
+  return `${beforeClean}\n\n${afterClean}`
+}
 
-  return { nextDraft: combined, removed: true }
+/** Reference values may come back fenced (`@file:x` → @file:`x`); compare without fences. */
+function withoutRefFences(text: string): string {
+  return text.replace(/[`"']/g, '')
+}
+
+/**
+ * Find the quote the plugin just appended in the host's post-paint readback:
+ * the last `n` lines (n = the block's line count), accepted when they equal the
+ * block or differ only by the reference fences Desktop adds while hydrating
+ * chips. Null when the readback does not end with that quote.
+ */
+export function locateAppendedBlock(readback: string, block: string): TrackedSpan | null {
+  const trimmed = readback.replace(/\s+$/, '')
+  const lineCount = block.split('\n').length
+  const lines = trimmed.split('\n')
+  if (lines.length < lineCount) return null
+  const candidate = lines.slice(-lineCount).join('\n')
+  if (candidate !== block && withoutRefFences(candidate) !== withoutRefFences(block)) return null
+  return { start: trimmed.length - candidate.length, block: candidate }
 }
 
 /**

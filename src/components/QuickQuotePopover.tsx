@@ -37,7 +37,9 @@ export function QuickQuotePopover() {
   }, [])
 
   // Fresh selection → fresh copy state; always drop a pending feedback timer.
+  // Closing (null) keeps "Copied" in the live region until its timer ends.
   useEffect(() => {
+    if (selectionKey === null) return
     setCopied(false)
     return () => {
       if (copiedTimerRef.current !== null && typeof window !== 'undefined') {
@@ -91,6 +93,10 @@ export function QuickQuotePopover() {
         ref={probeRef}
         style={{ position: 'fixed', left: 0, top: 0, width: 0, height: 0, pointerEvents: 'none', visibility: 'hidden' }}
       />
+      {/* Always mounted (outside the toolbar) so "Copied" is announced even if the pill closes right away. */}
+      <span aria-live="polite" className="sr-only" role="status">
+        {copied ? t('action.copied') : ''}
+      </span>
       {selection ? (
         <Popover
           key={selection.selectionKey}
@@ -119,7 +125,7 @@ export function QuickQuotePopover() {
             align="center"
             aria-label={t('popover.ariaLabel')}
             arrowPadding={14}
-            className="w-auto min-w-0 rounded-full p-1 shadow-nous motion-reduce:animate-none motion-reduce:transition-none"
+            className="w-auto min-w-0 p-1 shadow-nous motion-reduce:animate-none motion-reduce:transition-none"
             collisionPadding={12}
             data-quickquote-ui="popover"
             onCloseAutoFocus={(event) => event.preventDefault()}
@@ -134,11 +140,11 @@ export function QuickQuotePopover() {
             <div className="flex items-center gap-0.5" data-quickquote-ui="actions">
               <Button
                 aria-label={t('action.quoteSelection')}
-                className="h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-(--chrome-action-hover)"
+                className="text-(--ui-text-primary)"
                 data-quickquote-action="quote"
                 onClick={handleQuote}
                 onMouseDown={(event) => event.preventDefault()}
-                size="xs"
+                size="sm"
                 type="button"
                 variant="ghost"
               >
@@ -150,10 +156,7 @@ export function QuickQuotePopover() {
               <Tip label={copyLabel} side={selection.anchor.preferredSide}>
                 <Button
                   aria-label={copyLabel}
-                  className={cn(
-                    'size-7 rounded-full text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground',
-                    copied && 'text-(--ui-green)'
-                  )}
+                  className={cn(copied && 'text-(--ui-green)')}
                   data-quickquote-action="copy"
                   onClick={handleCopy}
                   onMouseDown={(event) => event.preventDefault()}
@@ -165,9 +168,6 @@ export function QuickQuotePopover() {
                 </Button>
               </Tip>
             </div>
-            <span aria-live="polite" className="sr-only" role="status">
-              {copied ? t('action.copied') : ''}
-            </span>
           </PopoverContent>
         </Popover>
       ) : null}

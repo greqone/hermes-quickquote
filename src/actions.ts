@@ -1,32 +1,33 @@
-import { haptic, host, writeClipboardText } from '@hermes/plugin-sdk'
+import { haptic, writeClipboardText } from '@hermes/plugin-sdk'
 
 import {
-  clearQuotesFromComposer,
+  appendQuoteToComposer,
   enqueueComposerOp,
-  insertQuoteIntoComposer,
-  removeQuoteFromComposer
+  focusComposer,
+  readComposerDraft,
+  writeComposerDraft
 } from './composer-bridge'
-import { formatQuoteBlock } from './format'
+import { formatQuoteBlock, removeSpan } from './format'
 import { captureValidSelection, type CapturedSelection } from './selection'
 import {
   $activeSelection,
   $quotesBySession,
   $settings,
-  clearRememberedSelection,
   bindSelectionOwner,
+  clearRememberedSelection,
   clearSessionQuotes,
+  commitTrackedDraft,
   composerAddressFromStripKey,
-  dropQuoteEntry,
   FRESH_SESSION_KEY,
   getPluginGeneration,
   getRecentCapturedSelection,
   isStripKeyAmbiguous,
   normalizeSessionKey,
-  type ResolvedQuoteDestination,
-  pruneQuotesNotInDraft,
   type QuotedEntry,
   recordQuoteForSession,
-  resolveDestinationForSelection
+  type ResolvedQuoteDestination,
+  resolveDestinationForSelection,
+  syncTrackedQuotes
 } from './state'
 
 function resolveActionSelection(explicit?: CapturedSelection | null): CapturedSelection | null {
@@ -96,17 +97,25 @@ export async function quoteSelection(explicit?: CapturedSelection | null): Promi
       return false
     }
 
-    const result = await insertQuoteIntoComposer(dest.composerAddress, formattedBlock)
-    if (!result.ok || !result.trackedBlock || gen !== getPluginGeneration()) {
+    const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock)
+    if (!result || gen !== getPluginGeneration()) {
       return false
     }
 
-    recordQuoteForSession(dest.stripKey, {
-      rawText: selection.text,
-      formattedBlock: result.trackedBlock,
-      isCode: selection.isCode,
-      codeLanguage: selection.codeLanguage
-    })
+    // The quote is in the draft either way; it is tracked (removable from the
+    // strip) only when its exact position in the painted draft is known.
+    if (result.span) {
+      recordQuoteForSession(dest.stripKey, {
+        rawText: selection.text,
+        isCode: selection.isCode,
+        codeLanguage: selection.codeLanguage,
+        before: result.before,
+        after: result.after,
+        span: result.span
+      })
+    } else {
+      syncTrackedQuotes(dest.stripKey, result.after)
+    }
 
     clearRememberedSelection()
 
@@ -177,10 +186,26 @@ export async function copySelectionAsQuote(explicit?: CapturedSelection | null):
   }
 }
 
+function tapHaptic(): void {
+  try {
+    haptic?.('tap')
+  } catch {
+    // Haptics are optional.
+  }
+}
+
+function stripKeyOf(stripKeyOrSessionId: string | null): string {
+  return stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId)
+}
+
 /**
- * Remove a single tracked quote entry from the session's live draft (exact
- * occurrence by index, never touching user-edited lines) and drop it from the
- * strip only after host ACK (or when already absent from the draft).
+ * Remove one tracked quote from its session's draft.
+ *
+ * The quote is located by the position it has been followed to since it was
+ * inserted (never by searching for its text), so identical text the user typed
+ * or a line inside another quote can never be deleted. If its exact position
+ * is lost (the user edited it), the strip entry is dropped and the draft is
+ * left untouched.
  */
 export async function removeTrackedQuote(
   stripKeyOrSessionId: string | null,
@@ -188,87 +213,65 @@ export async function removeTrackedQuote(
   composerAddress?: string | null
 ): Promise<boolean> {
   const gen = getPluginGeneration()
-  const key =
-    stripKeyOrSessionId === FRESH_SESSION_KEY
-      ? FRESH_SESSION_KEY
-      : normalizeSessionKey(stripKeyOrSessionId)
+  const key = stripKeyOf(stripKeyOrSessionId)
   const address = composerAddress ?? composerAddressFromStripKey(key)
 
   return enqueueComposerOp(key, async () => {
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false
 
-    const list = $quotesBySession.get()[key] ?? []
-    const entryIndex = list.findIndex((item) => item.id === entry.id)
-    if (entryIndex === -1) return false
+    const draft = await readComposerDraft(address)
+    if (draft === null || gen !== getPluginGeneration()) return false
 
-    // Quotes are appended, so tracked copies are the TRAILING occurrences of
-    // their text: count identical tracked entries after this one and remove
-    // that many-from-the-end. Identical text the user wrote earlier is never hit.
-    let fromEnd = 0
-    for (let i = entryIndex + 1; i < list.length; i += 1) {
-      if (list[i]?.formattedBlock === entry.formattedBlock) {
-        fromEnd += 1
-      }
-    }
+    const survivors = syncTrackedQuotes(key, draft)
+    const target = survivors.find((item) => item.id === entry.id)
+    if (!target) return true // Already gone from the draft; the strip just caught up.
 
-    const outcome = await removeQuoteFromComposer(address, entry.formattedBlock, fromEnd)
-    if (gen !== getPluginGeneration()) return false
+    const after = await writeComposerDraft(address, removeSpan(draft, target.start, target.formattedBlock.length))
+    if (after === null || gen !== getPluginGeneration()) return false
 
-    if (outcome === 'failed') {
-      return false
-    }
-
-    dropQuoteEntry(key, entry.id)
-    if (outcome === 'removed') {
-      try {
-        haptic?.('tap')
-      } catch {
-        // Ignore optional haptics.
-      }
-    }
+    commitTrackedDraft(
+      key,
+      draft,
+      survivors.filter((item) => item.id !== entry.id)
+    )
+    syncTrackedQuotes(key, after)
+    focusComposer(address)
+    tapHaptic()
     return true
   })
 }
 
-/**
- * Remove every tracked quote for a session from its live draft and clear the
- * strip only after ACK (or when already absent from the draft).
- */
+/** Remove every tracked quote of a session from its draft (by position, see `removeTrackedQuote`). */
 export async function clearTrackedQuotes(
   stripKeyOrSessionId: string | null,
   composerAddress?: string | null
 ): Promise<boolean> {
   const gen = getPluginGeneration()
-  const key =
-    stripKeyOrSessionId === FRESH_SESSION_KEY
-      ? FRESH_SESSION_KEY
-      : normalizeSessionKey(stripKeyOrSessionId)
+  const key = stripKeyOf(stripKeyOrSessionId)
   const address = composerAddress ?? composerAddressFromStripKey(key)
 
   return enqueueComposerOp(key, async () => {
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return false
+    if (($quotesBySession.get()[key] ?? []).length === 0) return false
 
-    const existing = $quotesBySession.get()[key] ?? []
-    if (existing.length === 0) return false
+    const draft = await readComposerDraft(address)
+    if (draft === null || gen !== getPluginGeneration()) return false
 
-    const outcome = await clearQuotesFromComposer(
-      address,
-      existing.map((entry) => entry.formattedBlock)
-    )
-    if (gen !== getPluginGeneration()) return false
+    const survivors = syncTrackedQuotes(key, draft)
+    if (survivors.length === 0) return true
 
-    if (outcome === 'failed') {
-      return false
+    // Back to front, so earlier offsets stay valid while later spans go.
+    let next = draft
+    for (const item of [...survivors].sort((x, y) => y.start - x.start)) {
+      next = removeSpan(next, item.start, item.formattedBlock.length)
     }
+
+    const after = await writeComposerDraft(address, next)
+    if (after === null || gen !== getPluginGeneration()) return false
 
     clearSessionQuotes(key)
-    if (outcome === 'removed') {
-      try {
-        haptic?.('tap')
-      } catch {
-        // Ignore optional haptics.
-      }
-    }
+    focusComposer(address)
+    tapHaptic()
     return true
   })
 }
@@ -281,18 +284,10 @@ export async function syncSessionQuotesWithDraft(
   composerAddress?: string | null
 ): Promise<void> {
   const gen = getPluginGeneration()
-  const key =
-    stripKeyOrSessionId === FRESH_SESSION_KEY
-      ? FRESH_SESSION_KEY
-      : normalizeSessionKey(stripKeyOrSessionId)
+  const key = stripKeyOf(stripKeyOrSessionId)
 
   const existing = $quotesBySession.get()[key]
   if (!existing || existing.length === 0) {
-    return
-  }
-
-  const getDraft = host.composer?.getDraft
-  if (typeof getDraft !== 'function') {
     return
   }
 
@@ -300,21 +295,14 @@ export async function syncSessionQuotesWithDraft(
 
   await enqueueComposerOp(key, async () => {
     // Two composers answering for one session: the read could come from the
-    // other one, so never prune from it.
+    // other one, so never reconcile from it.
     if (gen !== getPluginGeneration() || isStripKeyAmbiguous(key)) return
     const current = $quotesBySession.get()[key]
     if (!current || current.length === 0) return
 
-    try {
-      const draft = await getDraft(address)
-      if (gen !== getPluginGeneration()) return
-      if (draft === null) {
-        return
-      }
-      pruneQuotesNotInDraft(key, draft)
-    } catch {
-      // Keep current UI state on transient bus errors.
-    }
+    const draft = await readComposerDraft(address)
+    if (draft === null || gen !== getPluginGeneration()) return
+    syncTrackedQuotes(key, draft)
   })
 }
 

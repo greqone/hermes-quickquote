@@ -1,6 +1,6 @@
 import { atom, host, type PluginStorage } from '@hermes/plugin-sdk'
 
-import { createQuotePreview, DEFAULT_MAX_QUOTE_CHARS, findExactBlockOccurrences, type QuoteStyle } from './format'
+import { createQuotePreview, DEFAULT_MAX_QUOTE_CHARS, type QuoteStyle, reconcileSpans, type TrackedSpan } from './format'
 import type { CapturedSelection, QuoteSourceScope } from './selection'
 
 export interface QuickQuoteSettings {
@@ -20,11 +20,19 @@ export interface QuotedEntry {
   readonly isCode: boolean
   readonly codeLanguage: string | null
   readonly createdAt: number
+  /** Offset of `formattedBlock` in the session's last known draft (see `trackedDrafts`). */
+  readonly start: number
 }
 
 export interface RegisteredComposerSurface {
   readonly token: string
-  /** Live `data-composer-target` of the chat surface this composer sits in (re-read: pop-out moves it). */
+  /**
+   * Live identity of the chat surface this composer belongs to (Desktop's
+   * per-ChatView `data-composer-owner` / `data-composer-surface-id`). Re-read on
+   * every lookup: a popped-out composer is re-parented under `document.body`.
+   */
+  readonly getSurfaceId: () => string | null
+  /** Live composer target (`main`, `tile:<id>`), docked or floating. */
   readonly getComposerTarget: () => string | null
   readonly sessionId: string | null
   readonly storedSessionId: string | null
@@ -76,6 +84,22 @@ function surfaceTarget(surface: RegisteredComposerSurface): string | null {
     return null
   }
 }
+
+function surfaceIdOf(surface: RegisteredComposerSurface): string | null {
+  try {
+    return surface.getSurfaceId()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The draft each tracked session had when its quote positions were last
+ * reconciled. Every later read is diffed against it, so a quote is followed by
+ * position rather than re-found by text (identical text the user types is
+ * never mistaken for it).
+ */
+const trackedDrafts = new Map<string, string>()
 
 export const $settings = atom<QuickQuoteSettings>({ ...DEFAULT_SETTINGS })
 export const $activeSelection = atom<CapturedSelection | null>(null)
@@ -321,11 +345,14 @@ export function resolveDestinationForSelection(selection: CapturedSelection): Re
     }
   }
 
-  // 2. The mounted composer whose chat surface holds the selection (e.g. 'main').
+  // 2. The mounted composer of the exact chat surface holding the selection
+  //    (by surface identity — survives composer pop-out), else by target.
   const target = selection.composerTarget
   if (!target) return null
 
-  const candidates = Array.from(mountedSurfaces.values()).filter((s) => surfaceTarget(s) === target)
+  const all = Array.from(mountedSurfaces.values())
+  const bySurface = selection.surfaceId ? all.filter((s) => surfaceIdOf(s) === selection.surfaceId) : []
+  const candidates = bySurface.length > 0 ? bySurface : all.filter((s) => surfaceTarget(s) === target)
   const visible = candidates.filter(surfaceVisible)
   // Keep-alive tabs can mount several hidden primary composers; only a single
   // visible owner is unambiguous.
@@ -394,35 +421,95 @@ export function resolveFocusedDestination(): ResolvedQuoteDestination {
   }
 }
 
+function keyOf(stripKeyOrSessionId: string | null): string {
+  return stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId)
+}
+
+function setSessionEntries(key: string, list: readonly QuotedEntry[]): void {
+  const currentMap = $quotesBySession.get()
+  const nextMap: Record<string, readonly QuotedEntry[]> = { ...currentMap }
+  if (list.length === 0) {
+    delete nextMap[key]
+    trackedDrafts.delete(key)
+  } else {
+    nextMap[key] = list
+  }
+  $quotesBySession.set(nextMap)
+}
+
+/**
+ * Follow a session's tracked quotes from the last known draft to `draft`.
+ * Quotes whose exact text can no longer be located are dropped (never guessed);
+ * `claimed` spans are reserved for a quote being added. Returns the survivors.
+ */
+function followDraft(key: string, draft: string, claimed: readonly TrackedSpan[] = []): readonly QuotedEntry[] {
+  const list = $quotesBySession.get()[key] ?? []
+  const prev = trackedDrafts.get(key)
+  if (list.length === 0 || prev === undefined) {
+    trackedDrafts.set(key, draft)
+    return list
+  }
+
+  const starts = reconcileSpans(
+    prev,
+    draft,
+    list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
+    claimed
+  )
+  const next: QuotedEntry[] = []
+  list.forEach((entry, i) => {
+    const start = starts[i]
+    if (start === null || start === undefined) return
+    next.push(start === entry.start ? entry : { ...entry, start })
+  })
+
+  trackedDrafts.set(key, draft)
+  const changed = next.length !== list.length || next.some((entry, i) => entry !== list[i])
+  if (changed) setSessionEntries(key, next)
+  return next
+}
+
+/**
+ * Track a quote that was just appended: `before` is the draft it was appended
+ * to, `after` the draft the host painted, `span` where the quote sits in it.
+ */
 export function recordQuoteForSession(
   stripKeyOrSessionId: string | null,
   payload: {
     rawText: string
-    formattedBlock: string
     isCode: boolean
     codeLanguage: string | null
+    before: string
+    after: string
+    span: TrackedSpan
   }
 ): QuotedEntry {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId)
+  const key = keyOf(stripKeyOrSessionId)
+  // Edits made since the last sync, then the append itself (whose new span is
+  // reserved so no older entry can be re-anchored onto it).
+  followDraft(key, payload.before)
+  const existing = followDraft(key, payload.after, [payload.span])
+
   const preview = createQuotePreview(payload.rawText)
   entryCounter += 1
-
   const entry: QuotedEntry = {
     id: `qq-${Date.now()}-${entryCounter}`,
     rawText: payload.rawText,
-    formattedBlock: payload.formattedBlock,
+    formattedBlock: payload.span.block,
     preview: preview.singleLine,
     lineCount: preview.lineCount,
     isCode: payload.isCode,
     codeLanguage: payload.codeLanguage,
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    start: payload.span.start
   }
 
   const currentMap = $quotesBySession.get()
-  const existing = currentMap[key] ?? []
-  const nextList = [...existing, entry].slice(-MAX_QUOTES_PER_SESSION)
-
-  const nextMap: Record<string, readonly QuotedEntry[]> = { ...currentMap, [key]: nextList }
+  const nextMap: Record<string, readonly QuotedEntry[]> = {
+    ...currentMap,
+    [key]: [...existing, entry].slice(-MAX_QUOTES_PER_SESSION)
+  }
+  trackedDrafts.set(key, payload.after)
 
   // Bound total tracked sessions to prevent unbounded growth in long-lived windows.
   const keys = Object.keys(nextMap)
@@ -430,6 +517,7 @@ export function recordQuoteForSession(
     const oldestKey = keys.find((k) => k !== key)
     if (oldestKey) {
       delete nextMap[oldestKey]
+      trackedDrafts.delete(oldestKey)
     }
   }
 
@@ -438,70 +526,46 @@ export function recordQuoteForSession(
 }
 
 export function dropQuoteEntry(stripKeyOrSessionId: string | null, entryId: string): void {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId)
-  const currentMap = $quotesBySession.get()
-  const list = currentMap[key]
+  const key = keyOf(stripKeyOrSessionId)
+  const list = $quotesBySession.get()[key]
   if (!list || list.length === 0) return
-
-  const filtered = list.filter((item) => item.id !== entryId)
-  const nextMap = { ...currentMap }
-  if (filtered.length === 0) {
-    delete nextMap[key]
-  } else {
-    nextMap[key] = filtered
-  }
-  $quotesBySession.set(nextMap)
+  setSessionEntries(
+    key,
+    list.filter((item) => item.id !== entryId)
+  )
 }
 
 export function clearSessionQuotes(stripKeyOrSessionId: string | null): void {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId)
-  const currentMap = $quotesBySession.get()
-  if (!(key in currentMap)) return
-  const nextMap = { ...currentMap }
-  delete nextMap[key]
-  $quotesBySession.set(nextMap)
+  const key = keyOf(stripKeyOrSessionId)
+  trackedDrafts.delete(key)
+  if (!(key in $quotesBySession.get())) return
+  setSessionEntries(key, [])
 }
 
 /**
- * Reconcile tracked quote entries 1-to-1 against exact, line-bounded occurrences
- * in the live composer draft. Handles duplicate identical quotes accurately:
- * if 2 identical quotes were tracked and 1 remains in the draft, exactly 1 stays.
+ * Reconcile a session's tracked quotes with its live draft (by position, see
+ * `followDraft`) and return the survivors with their current offsets.
  */
-export function pruneQuotesNotInDraft(stripKeyOrSessionId: string | null, liveDraft: string): void {
-  const key = stripKeyOrSessionId === FRESH_SESSION_KEY ? FRESH_SESSION_KEY : normalizeSessionKey(stripKeyOrSessionId)
-  const currentMap = $quotesBySession.get()
-  const list = currentMap[key]
-  if (!list || list.length === 0) return
-
+export function syncTrackedQuotes(stripKeyOrSessionId: string | null, liveDraft: string): readonly QuotedEntry[] {
+  const key = keyOf(stripKeyOrSessionId)
+  const list = $quotesBySession.get()[key]
+  if (!list || list.length === 0) return []
   if (liveDraft.trim().length === 0) {
     clearSessionQuotes(key)
-    return
+    return []
   }
+  return followDraft(key, liveDraft)
+}
 
-  const availableByBlock = new Map<string, number>()
-  const remaining: QuotedEntry[] = []
-
-  for (const item of list) {
-    const block = item.formattedBlock.trim()
-    let avail = availableByBlock.get(block)
-    if (avail === undefined) {
-      avail = findExactBlockOccurrences(liveDraft, block).length
-    }
-    if (avail > 0) {
-      remaining.push(item)
-      availableByBlock.set(block, avail - 1)
-    }
-  }
-
-  if (remaining.length === list.length) return
-
-  const nextMap = { ...currentMap }
-  if (remaining.length === 0) {
-    delete nextMap[key]
-  } else {
-    nextMap[key] = remaining
-  }
-  $quotesBySession.set(nextMap)
+/** Remember the draft a successful removal left behind (survivors already re-positioned by the caller). */
+export function commitTrackedDraft(
+  stripKeyOrSessionId: string | null,
+  draft: string,
+  survivors: readonly QuotedEntry[]
+): void {
+  const key = keyOf(stripKeyOrSessionId)
+  setSessionEntries(key, survivors)
+  if (survivors.length > 0) trackedDrafts.set(key, draft)
 }
 
 export function resetAllState(): void {
@@ -509,6 +573,7 @@ export function resetAllState(): void {
   boundStorage = null
   lastCapturedSnapshot = null
   mountedSurfaces.clear()
+  trackedDrafts.clear()
   $activeSelection.set(null)
   $quotesBySession.set({})
   $popoverHostToken.set(null)

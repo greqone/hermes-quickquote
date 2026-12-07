@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
-  clearQuotesFromComposer,
+  appendQuoteToComposer,
   enqueueComposerOp,
-  insertQuoteIntoComposer,
-  removeQuoteFromComposer
+  readComposerDraft,
+  writeComposerDraft
 } from '../src/composer-bridge'
 import { __mockComposer } from './mocks/hermes-sdk'
 
@@ -14,72 +14,63 @@ describe('composer-bridge', () => {
   })
 
   it('appends through the id-addressed draft pair, never the target-routed insert bus', async () => {
-    const res = await insertQuoteIntoComposer('sess-1', '> Hello from assistant')
-    expect(res).toEqual({ ok: true, trackedBlock: '> Hello from assistant' })
+    const res = await appendQuoteToComposer('sess-1', '> Hello from assistant')
+    expect(res).toEqual({
+      before: '',
+      after: '> Hello from assistant\n\n',
+      span: { start: 0, block: '> Hello from assistant' }
+    })
     expect(__mockComposer.insertText).not.toHaveBeenCalled()
-    expect(__mockComposer.getDraft).toHaveBeenCalledWith('sess-1')
     expect(__mockComposer.setDraft).toHaveBeenCalledWith('sess-1', '> Hello from assistant\n\n')
-    expect(__mockComposer.drafts.get('sess-1')).toBe('> Hello from assistant\n\n')
     expect(__mockComposer.focus).toHaveBeenCalledWith('sess-1')
   })
 
   it('appends below existing draft content with a blank-line separator', async () => {
     __mockComposer.drafts.set('sess-1', 'Existing note')
-    const res = await insertQuoteIntoComposer('sess-1', '> Excerpt')
-    expect(res.ok).toBe(true)
+    const res = await appendQuoteToComposer('sess-1', '> Excerpt')
+    expect(res?.span).toEqual({ start: 15, block: '> Excerpt' })
     expect(__mockComposer.drafts.get('sess-1')).toBe('Existing note\n\n> Excerpt\n\n')
   })
 
-  it('tracks the canonical block the host painted (reference chips re-read as quoted refs)', async () => {
-    __mockComposer.drafts.set('sess-1', 'see @file:`src/a.ts`')
-    // Desktop hydrates `@file:notes.md` into a chip and reads it back fenced.
+  it('tracks the block as painted even when hydration also rewrites the existing draft', async () => {
+    __mockComposer.drafts.set('sess-1', 'See @file:existing.md')
+    // Desktop hydrates every `@file:x` it paints and reads it back fenced.
     __mockComposer.setDraft.mockImplementationOnce(async (id: string | null, text: string) => {
-      __mockComposer.drafts.set(id ?? '', text.replace('@file:notes.md', '@file:`notes.md`'))
+      __mockComposer.drafts.set(id ?? '', text.replace(/@file:([\w.]+)/g, '@file:`$1`'))
       return true
     })
-    const res = await insertQuoteIntoComposer('sess-1', '> See @file:notes.md')
-    expect(res).toEqual({ ok: true, trackedBlock: '> See @file:`notes.md`' })
-    expect(__mockComposer.drafts.get('sess-1')).toBe('see @file:`src/a.ts`\n\n> See @file:`notes.md`\n\n')
+    const res = await appendQuoteToComposer('sess-1', '> See @file:notes.md')
+    expect(res?.after).toBe('See @file:`existing.md`\n\n> See @file:`notes.md`\n\n')
+    expect(res?.span).toEqual({ start: 25, block: '> See @file:`notes.md`' })
+  })
 
-    // …so Remove finds exactly what the composer holds.
-    expect(await removeQuoteFromComposer('sess-1', res.trackedBlock!)).toBe('removed')
-    expect(__mockComposer.drafts.get('sess-1')).toBe('see @file:`src/a.ts`')
+  it('reports an untrackable span (null) instead of guessing when the painted draft does not end with the quote', async () => {
+    __mockComposer.setDraft.mockImplementationOnce(async (id: string | null) => {
+      __mockComposer.drafts.set(id ?? '', 'something else entirely')
+      return true
+    })
+    const res = await appendQuoteToComposer('sess-1', '> lost in paint')
+    expect(res?.span).toBeNull()
   })
 
   it('fails closed when no composer answers for the session', async () => {
     __mockComposer.getDraft.mockResolvedValueOnce(null)
-    expect(await insertQuoteIntoComposer('gone', '> lost')).toEqual({ ok: false, trackedBlock: null })
+    expect(await appendQuoteToComposer('gone', '> lost')).toBeNull()
     expect(__mockComposer.setDraft).not.toHaveBeenCalled()
   })
 
   it('fails closed when the host rejects the write', async () => {
     __mockComposer.setDraft.mockResolvedValueOnce(false)
-    expect(await insertQuoteIntoComposer('sess-1', '> nope')).toEqual({ ok: false, trackedBlock: null })
+    expect(await appendQuoteToComposer('sess-1', '> nope')).toBeNull()
     expect(__mockComposer.focus).not.toHaveBeenCalled()
   })
 
-  it('removes a single quote from the live draft and ACKs "removed"', async () => {
-    __mockComposer.drafts.set('sess-1', '> First\n\n> Second\n\nMy reply')
-    expect(await removeQuoteFromComposer('sess-1', '> Second')).toBe('removed')
-    expect(__mockComposer.drafts.get('sess-1')).toBe('> First\n\nMy reply')
-  })
-
-  it('reports "not_found" for a quote the user already deleted, without writing', async () => {
-    __mockComposer.drafts.set('sess-1', 'Only my words')
-    expect(await removeQuoteFromComposer('sess-1', '> Gone')).toBe('not_found')
-    expect(__mockComposer.setDraft).not.toHaveBeenCalled()
-  })
-
-  it('reports "failed" when the host rejects the write, so the strip keeps the entry', async () => {
-    __mockComposer.drafts.set('sess-1', '> Keep me')
+  it('reads and writes drafts, returning the painted readback', async () => {
+    __mockComposer.drafts.set('sess-1', 'abc')
+    expect(await readComposerDraft('sess-1')).toBe('abc')
+    expect(await writeComposerDraft('sess-1', 'xyz')).toBe('xyz')
     __mockComposer.setDraft.mockResolvedValueOnce(false)
-    expect(await removeQuoteFromComposer('sess-1', '> Keep me')).toBe('failed')
-  })
-
-  it('clears all tracked quotes while leaving user text intact', async () => {
-    __mockComposer.drafts.set('sess-1', '> First\n\n> Second\n\nMy reply')
-    expect(await clearQuotesFromComposer('sess-1', ['> First', '> Second'])).toBe('removed')
-    expect(__mockComposer.drafts.get('sess-1')).toBe('My reply')
+    expect(await writeComposerDraft('sess-1', 'rejected')).toBeNull()
   })
 
   it('serializes operations per key and never poisons the queue after a failure', async () => {

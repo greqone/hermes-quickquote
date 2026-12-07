@@ -26,11 +26,13 @@ function tipPreview(raw: string): string {
 }
 
 function QuoteStripRow({
+  describedBy,
   disabled,
   entry,
   onRemove,
   t
 }: {
+  describedBy?: string
   disabled: boolean
   entry: QuotedEntry
   onRemove: (entry: QuotedEntry) => void
@@ -59,7 +61,8 @@ function QuoteStripRow({
       ) : null}
       <Button
         aria-label={t('action.removeQuoteNamed', entry.preview)}
-        className="shrink-0 rounded-md text-(--ui-text-tertiary) hover:text-foreground"
+        aria-describedby={describedBy}
+        className="shrink-0 text-(--ui-text-tertiary)"
         data-quickquote-action="remove-quote"
         disabled={disabled}
         onClick={() => onRemove(entry)}
@@ -70,6 +73,24 @@ function QuoteStripRow({
         <XIcon className="size-3" />
       </Button>
     </div>
+  )
+}
+
+/** Desktop stamps the composer host with its ChatView's surface id, docked or floating. */
+function composerSurfaceIdOf(el: HTMLElement | null): string | null {
+  return (
+    el?.closest('[data-composer-owner]')?.getAttribute('data-composer-owner') ??
+    el?.closest('[data-composer-surface-id]')?.getAttribute('data-composer-surface-id') ??
+    null
+  )
+}
+
+/** `main` / `tile:<id>` of this composer; a floating host carries it as `data-floating-composer-target`. */
+function composerTargetOf(el: HTMLElement | null): string | null {
+  return (
+    el?.closest('[data-floating-composer-target]')?.getAttribute('data-floating-composer-target') ??
+    el?.closest('[data-composer-target]')?.getAttribute('data-composer-target') ??
+    null
   )
 }
 
@@ -103,9 +124,10 @@ export function ComposerQuoteSurface() {
   useLayoutEffect(() => {
     registerComposerSurface({
       token: instanceToken,
-      // Read live: a popped-out composer is re-parented, so cache nothing.
-      getComposerTarget: () =>
-        markerRef.current?.closest('[data-composer-target]')?.getAttribute('data-composer-target') ?? null,
+      // Read live: a popped-out composer is re-parented under `document.body`
+      // (Desktop floating-surface.tsx), so cache nothing.
+      getSurfaceId: () => composerSurfaceIdOf(markerRef.current),
+      getComposerTarget: () => composerTargetOf(markerRef.current),
       sessionId: session.sessionId,
       storedSessionId: session.storedSessionId,
       isVisible: () => isMarkerVisible(markerRef.current)
@@ -123,6 +145,7 @@ export function ComposerQuoteSurface() {
   // The same chat open twice (main + tile): Desktop cannot tell the two drafts
   // apart by session id, so editing controls stay off until one closes.
   const locked = isStripKeyAmbiguous(stripKey)
+  const lockedNoteId = `${instanceToken}-locked`
 
   return (
     <>
@@ -150,7 +173,8 @@ export function ComposerQuoteSurface() {
             </div>
             {entries.length > 1 ? (
               <Button
-                className="h-6 shrink-0 rounded-md px-2 text-[0.68rem]"
+                aria-describedby={locked ? lockedNoteId : undefined}
+                className="shrink-0"
                 data-quickquote-action="clear-all"
                 disabled={locked}
                 onClick={() => void clearTrackedQuotes(stripKey, composerAddress)}
@@ -162,9 +186,15 @@ export function ComposerQuoteSurface() {
               </Button>
             ) : null}
           </div>
+          {locked ? (
+            <p className="text-[0.66rem] leading-4 text-(--ui-text-tertiary)" id={lockedNoteId}>
+              {t('strip.locked')}
+            </p>
+          ) : null}
           <div className="flex max-h-32 min-w-0 flex-col gap-0.5 overflow-y-auto pb-0.5">
             {entries.map((entry) => (
               <QuoteStripRow
+                describedBy={locked ? lockedNoteId : undefined}
                 disabled={locked}
                 entry={entry}
                 key={entry.id}
