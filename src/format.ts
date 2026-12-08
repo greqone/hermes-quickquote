@@ -430,27 +430,133 @@ function fenceRefStem(stem: string): string | null {
  * calling whole-draft `setDraft`. Desktop's `renderComposerContents` hydrates
  * bare `@kind:value.` tokens through `unwrapReferenceValue`, which strips
  * trailing `[,.;!?]+` from unfenced values. Fencing the stem keeps the
- * punctuation outside the chip (`@file:`report.md`.`) so it survives intact.
+ * punctuation outside the chip (`@file:`report.md`.`) so it survives intact,
+ * and a parent-directory token (`..`) is fenced whole (`@folder:`..``) so
+ * Desktop does not turn it into an empty chip.
  * Returns `lossless: false` when a bare reference has trailing punctuation
  * whose stem cannot be fenced (e.g. `@file:.` or a stem containing all three
- * quote delimiters) — callers refuse destructive rewrites rather than drop user text.
+ * quote delimiters) — callers refuse writes rather than drop user text.
  */
-export function preserveBareRefPunctuation(text: string): { text: string; lossless: boolean } {
+export function preserveBareRefPunctuation(text: string): {
+  text: string
+  lossless: boolean
+  edits: readonly DraftEdit[]
+} {
   let lossless = true
-  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind: string, raw: string) => {
+  const edits: DraftEdit[] = []
+  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind: string, raw: string, offset: number) => {
     if (isFencedRefValue(raw)) return match
     const trailing = raw.match(/^(.*?)([,.;!?]+)$/)
     if (!trailing) return match
     const stem = trailing[1]!
     const punct = trailing[2]!
+    // Literal parent-directory reference (`@folder:..` / `@file:..`): fence the
+    // whole `..` token so Desktop preserves it as a chip value instead of empty.
+    if (raw === '..') {
+      const replacement = `@${kind}:\`..\``
+      edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length })
+      return replacement
+    }
     const fenced = fenceRefStem(stem)
     if (!fenced) {
       lossless = false
       return match
     }
-    return `@${kind}:${fenced}${punct}`
+    const replacement = `@${kind}:${fenced}${punct}`
+    edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length })
+    return replacement
   })
-  return { text: next, lossless }
+  return { text: next, lossless, edits }
+}
+
+/**
+ * Predict Desktop's deterministic `renderComposerContents` reference hydration
+ * (`rich-editor.ts` `unquoteRef` + `quoteRefValue`), returning both the hydrated
+ * text and the sorted, non-overlapping edits that produced it.
+ */
+export function predictDesktopHydration(text: string): { text: string; edits: readonly DraftEdit[] } {
+  const edits: DraftEdit[] = []
+  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind: string, raw: string, offset: number) => {
+    const value = isFencedRefValue(raw) ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')
+    const fenced = fenceRefStem(value)
+    const replacement = `@${kind}:${fenced ?? `\`${value}\``}`
+    if (replacement === match) return match
+    edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length })
+    return replacement
+  })
+  return { text: next, edits }
+}
+
+/**
+ * Shift spans through a sorted list of non-overlapping edits expressed in
+ * `before` coordinates. Any span overlapped by an edit becomes null.
+ */
+export function shiftSpansThroughEdits(
+  spans: readonly TrackedSpan[],
+  edits: readonly DraftEdit[]
+): Array<number | null> {
+  if (edits.length === 0) return spans.map((s) => s.start)
+  return spans.map((span) => {
+    const spanEnd = span.start + span.block.length
+    let delta = 0
+    for (const edit of edits) {
+      if (edit.oldEnd <= span.start) {
+        delta += edit.newEnd - edit.oldEnd
+      } else if (edit.start >= spanEnd) {
+        break
+      } else {
+        return null
+      }
+    }
+    return span.start + delta
+  })
+}
+
+/**
+ * Exact offset mapping across a plugin-initiated whole-draft write (punctuation
+ * fencing + Desktop chip hydration, plus an optional trailing append when
+ * `prefixOnly` is true). Avoids collapsing disjoint reference rewrites into a
+ * single wide diff or searching by text when identical copies exist nearby.
+ * Returns null if `after` did not match the predicted hydration (caller falls
+ * back to `reconcileSpans`).
+ */
+export function mapSpansThroughKnownRewrite(
+  before: string,
+  after: string,
+  spans: readonly TrackedSpan[],
+  options: { claimed?: readonly TrackedSpan[]; prefixOnly?: boolean } = {}
+): Array<number | null> | null {
+  const { claimed = [], prefixOnly = false } = options
+  const pre = preserveBareRefPunctuation(before)
+  const hyd = predictDesktopHydration(pre.text)
+
+  if (prefixOnly) {
+    const prefix = hyd.text.replace(/\n+$/, '')
+    if (!after.startsWith(prefix)) return null
+    if (prefix.length > 0 && after.length > prefix.length && after[prefix.length] !== '\n') {
+      return null
+    }
+  } else if (after !== hyd.text) {
+    return null
+  }
+
+  const afterPre = shiftSpansThroughEdits(spans, pre.edits)
+  const used: Array<[number, number]> = claimed.map((c) => [c.start, c.start + c.block.length])
+  const overlapsUsed = (start: number, end: number) => used.some(([a, b]) => start < b && end > a)
+
+  return spans.map((span, i) => {
+    const midStart = afterPre[i]
+    if (midStart === null || midStart === undefined) return null
+    const [finalStart] = shiftSpansThroughEdits([{ start: midStart, block: span.block }], hyd.edits)
+    if (finalStart === null || finalStart === undefined) return null
+    const finalEnd = finalStart + span.block.length
+    if (finalStart < 0 || finalEnd > after.length) return null
+    if (after.slice(finalStart, finalEnd) !== span.block) return null
+    if (!isLineBoundedAt(after, finalStart, span.block)) return null
+    if (overlapsUsed(finalStart, finalEnd)) return null
+    used.push([finalStart, finalEnd])
+    return finalStart
+  })
 }
 
 /**

@@ -77,6 +77,22 @@ function isMutatingKey(kb: KeyboardEvent): boolean {
 }
 
 /**
+ * Mirrors Desktop's `dragHasAttachments` (inline-refs.ts): workspace file,
+ * OS file, and browser link drops are handled by Desktop's in-place
+ * `insertInlineRefsIntoEditor` (which leaves unrelated quote DOM nodes intact)
+ * rather than native text drag-and-drop moves.
+ */
+function isAttachmentDrop(event: Event): boolean {
+  const dt = (event as DragEvent).dataTransfer
+  if (!dt) return false
+  const types = Array.from(dt.types || [])
+  if (types.includes('application/x-hermes-paths') || types.includes('text/uri-list') || types.includes('Files')) {
+    return true
+  }
+  return Array.from(dt.items || []).some((item) => item.kind === 'file')
+}
+
+/**
  * Safety net while quotes are tracked: a queued send clears the composer only
  * when the gateway accepts it, which no plugin event reports, so the strip
  * re-checks the drafts it tracks. Idle (no host calls) when nothing is tracked.
@@ -371,7 +387,11 @@ function registerQuickQuote(ctx: PluginContext): void {
       (event: Event) => {
         const editor = editorOf(event)
         if (!editor) return
-        noteOpaqueEdit(editor)
+        // Attachment / workspace file drops insert chips in place without replacing
+        // existing quote nodes; native text moves remain opaque.
+        if (!isAttachmentDrop(event)) {
+          noteOpaqueEdit(editor)
+        }
         scheduleDraftSync()
       },
       { capture: true }

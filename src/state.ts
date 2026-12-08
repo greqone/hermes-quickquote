@@ -8,7 +8,14 @@ import {
   resolveDomAnchor,
   walkEditorSegments
 } from './editor-dom'
-import { createQuotePreview, DEFAULT_MAX_QUOTE_CHARS, type QuoteStyle, reconcileSpans, type TrackedSpan } from './format'
+import {
+  createQuotePreview,
+  DEFAULT_MAX_QUOTE_CHARS,
+  mapSpansThroughKnownRewrite,
+  type QuoteStyle,
+  reconcileSpans,
+  type TrackedSpan
+} from './format'
 import type { CapturedSelection, QuoteSourceScope } from './selection'
 
 export interface QuickQuoteSettings {
@@ -648,12 +655,12 @@ function followDraft(
 
   let starts: Array<number | null>
   if (knownEdit) {
-    starts = reconcileSpans(
-      prev,
-      draft,
-      list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-      { claimed, knownEdit: true }
-    )
+    const spans = list.map((entry) => ({ start: entry.start, block: entry.formattedBlock }))
+    const exact = mapSpansThroughKnownRewrite(prev, draft, spans, {
+      claimed,
+      prefixOnly: claimed.length > 0
+    })
+    starts = exact ?? reconcileSpans(prev, draft, spans, { claimed, knownEdit: true })
   } else {
     starts = new Array<number | null>(list.length).fill(null)
     const expectedEditor = findComposerEditorForKey(key)

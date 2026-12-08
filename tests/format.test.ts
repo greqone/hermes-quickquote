@@ -6,11 +6,14 @@ import {
   diffDrafts,
   formatQuoteBlock,
   locateAppendedBlock,
+  mapSpansThroughKnownRewrite,
   normalizeQuotedText,
+  predictDesktopHydration,
   preserveBareRefPunctuation,
   reconcileSpans,
   removeSpan,
   removeSpanWithEdit,
+  shiftSpansThroughEdits,
   shiftThroughEdit
 } from '../src/format'
 
@@ -243,47 +246,77 @@ describe('position tracking — replacements (wave 3)', () => {
 
 describe('preserveBareRefPunctuation', () => {
   it('fences bare Desktop references that end in sentence punctuation so setDraft keeps the punctuation', () => {
-    expect(preserveBareRefPunctuation('Check @file:report.md.')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:report.md.')).toMatchObject({
       text: 'Check @file:`report.md`.',
       lossless: true
     })
-    expect(preserveBareRefPunctuation('See @url:https://a.com/x, and @file:b.ts?!')).toEqual({
+    expect(preserveBareRefPunctuation('See @url:https://a.com/x, and @file:b.ts?!')).toMatchObject({
       text: 'See @url:`https://a.com/x`, and @file:`b.ts`?!',
+      lossless: true
+    })
+    expect(preserveBareRefPunctuation('Use @folder:..')).toMatchObject({
+      text: 'Use @folder:`..`',
       lossless: true
     })
   })
 
   it('leaves already-fenced refs, non-punctuated bare refs, and non-Desktop @tokens untouched', () => {
-    expect(preserveBareRefPunctuation('Check @file:`report.md.` and @file:"a.md". and @user:alice.')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:`report.md.` and @file:"a.md". and @user:alice.')).toMatchObject({
       text: 'Check @file:`report.md.` and @file:"a.md". and @user:alice.',
-      lossless: true
+      lossless: true,
+      edits: []
     })
-    expect(preserveBareRefPunctuation('Check @file:report.md')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:report.md')).toMatchObject({
       text: 'Check @file:report.md',
-      lossless: true
+      lossless: true,
+      edits: []
     })
   })
 
   it('picks an alternate fence delimiter when the stem contains backticks or double quotes', () => {
-    expect(preserveBareRefPunctuation('Check @file:a`b.')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:a`b.')).toMatchObject({
       text: 'Check @file:"a`b".',
       lossless: true
     })
-    expect(preserveBareRefPunctuation('Check @file:a`"b.')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:a`"b.')).toMatchObject({
       text: "Check @file:'a`\"b'.",
       lossless: true
     })
   })
 
   it('reports lossless=false when a punctuated bare reference cannot be fenced safely', () => {
-    expect(preserveBareRefPunctuation('Check @file:.')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:.')).toMatchObject({
       text: 'Check @file:.',
       lossless: false
     })
-    expect(preserveBareRefPunctuation('Check @file:a`b"c\'.')).toEqual({
+    expect(preserveBareRefPunctuation('Check @file:a`b"c\'.')).toMatchObject({
       text: 'Check @file:a`b"c\'.',
       lossless: false
     })
+  })
+
+  it('maps exact span offsets across disjoint reference rewrites surrounding duplicate text', () => {
+    const before = '@file:one.md.\n\n> Use stable API.\n\n> Use stable API.\n\n@file:two.md.'
+    const after = '@file:`one.md`.\n\n> Use stable API.\n\n> Use stable API.\n\n@file:`two.md`.\n\n> Second excerpt.\n\n'
+    const quote1Start = before.indexOf('> Use stable API.')
+    const quote2Start = after.indexOf('> Second excerpt.')
+    const mapped = mapSpansThroughKnownRewrite(
+      before,
+      after,
+      [{ start: quote1Start, block: '> Use stable API.' }],
+      { claimed: [{ start: quote2Start, block: '> Second excerpt.' }], prefixOnly: true }
+    )
+    expect(mapped).toEqual([after.indexOf('> Use stable API.')])
+    expect(predictDesktopHydration('See @file:a.ts and @file:b.ts').edits).toHaveLength(2)
+    expect(
+      shiftSpansThroughEdits(
+        [{ start: 10, block: 'mid' }],
+        [
+          { start: 0, oldEnd: 5, newEnd: 7 },
+          { start: 20, oldEnd: 25, newEnd: 27 }
+        ]
+      )
+    ).toEqual([12])
   })
 })
 

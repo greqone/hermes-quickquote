@@ -111,17 +111,20 @@ export async function appendQuoteToComposer(
   if (before === null) return null
 
   // Whole-draft setDraft hydrates bare Desktop references and strips trailing
-  // punctuation from unfenced values; preserve user punctuation explicitly, and
-  // fail closed rather than corrupt existing user text that cannot round-trip.
+  // punctuation from unfenced values; preserve punctuation explicitly on both
+  // the existing draft and the new quote, and fail closed rather than paint a
+  // corrupted reference that cannot round-trip.
   const safeBefore = preserveBareRefPunctuation(before)
   if (!safeBefore.lossless) return null
 
+  const safeBlock = preserveBareRefPunctuation(block)
+  if (!safeBlock.lossless) return null
+
   onBeforeWrite?.(before)
 
-  const safeBlock = preserveBareRefPunctuation(block).text
-  const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock))
+  const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock.text))
   if (after === null) return null
 
   focusComposer(address)
-  return { before, after, span: locateAppendedBlock(after, block) }
+  return { before, after, span: locateAppendedBlock(after, safeBlock.text) }
 }

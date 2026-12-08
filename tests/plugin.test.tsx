@@ -855,6 +855,8 @@ describe('hermes-quickquote plugin end-to-end', () => {
           <div data-role="assistant">
             <p id="w4-reply">Use stable API.</p>
             <p id="w4-reply-2">Second excerpt.</p>
+            <p id="w5-parent-dir">Use @folder:..</p>
+            <p id="w5-unfenceable">Check @file:.</p>
           </div>
           <form>
             <MockComposerSessionProvider value={{ sessionId: 'sess-w4', storedSessionId: 'sess-w4' }}>
@@ -1047,6 +1049,106 @@ describe('hermes-quickquote plugin end-to-end', () => {
         expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
         await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
         expect(readEditor(editor)).toBe('@file:`report.md` ')
+      } finally {
+        restore()
+      }
+    })
+
+    it('preserves @folder:.. in a quoted excerpt and fails closed on unfenceable references in the excerpt (W5-01)', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        await selectAndSettle(document.getElementById('w5-parent-dir')!.firstChild!, 0, 14)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect(readEditor(editor)).toBe('> Use @folder:`..`\n\n')
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+        await click(screen.getByRole('button', { name: /Remove quote: Use @folder/ }))
+        expect(readEditor(editor)).toBe('')
+
+        // Unfenceable reference inside the selected excerpt must refuse to write rather than corrupt it.
+        editor.replaceChildren(document.createTextNode('Existing draft'))
+        await selectAndSettle(document.getElementById('w5-unfenceable')!.firstChild!, 0, 13)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect(readEditor(editor)).toBe('Existing draft')
+        expect($quotesBySession.get()['sess-w4']).toBeUndefined()
+      } finally {
+        restore()
+      }
+    })
+
+    it('keeps quotes tracked after a workspace file attachment drop, while keeping plain text drops opaque (W5-04)', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+
+        // Workspace file drop (Desktop HERMES_PATHS_MIME) inserts chip in place outside the quote.
+        const fileDrop = new Event('drop', { bubbles: true, cancelable: true })
+        Object.defineProperty(fileDrop, 'dataTransfer', {
+          value: { types: ['application/x-hermes-paths'], items: [] }
+        })
+        fireEvent(editor, fileDrop)
+        editor.append(makeChip('file', 'report.md'), document.createTextNode(' '))
+        await flushAsync(1100)
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('@file:`report.md` ')
+
+        // Plain text drop (no attachment MIME) stays opaque and drops quote tracking.
+        paintEditor(editor, '')
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        const textDrop = new Event('drop', { bubbles: true, cancelable: true })
+        Object.defineProperty(textDrop, 'dataTransfer', {
+          value: { types: ['text/plain'], items: [{ kind: 'string' }] }
+        })
+        fireEvent(editor, textDrop)
+        editor.append(document.createTextNode('dragged text'))
+        await flushAsync(1100)
+        expect($quotesBySession.get()['sess-w4']).toBeUndefined()
+      } finally {
+        restore()
+      }
+    })
+
+    it('keeps the first quote tracked across a second quote when two bare reference rewrites surround a manual duplicate (W5-05)', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+
+        // Add bare `@file:one.md.` above the tracked quote without touching the quote node.
+        fireEvent(editor, new Event('beforeinput', { bubbles: true, cancelable: true }))
+        editor.insertBefore(document.createElement('br'), editor.firstChild)
+        editor.insertBefore(document.createElement('br'), editor.firstChild)
+        editor.insertBefore(document.createTextNode('@file:one.md.'), editor.firstChild)
+        fireEvent.input(editor)
+
+        // Add an identical manually-authored quote block and bare `@file:two.md.` below it.
+        typeTail(editor, '> Use stable API.')
+        editor.append(document.createElement('br'), document.createElement('br'))
+        typeTail(editor, '@file:two.md.')
+        await flushAsync(300)
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+
+        // Now quote a second excerpt: both bare refs get fenced, and Quote 1 must survive unambiguously!
+        await selectAndSettle(document.getElementById('w4-reply-2')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(2)
+
+        // Removing Quote 1 must delete ONLY Quote 1 and preserve both fenced refs, the manual duplicate, and Quote 2.
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe(
+          '@file:`one.md`.\n\n> Use stable API.\n\n@file:`two.md`.\n\n> Second excerpt.\n\n'
+        )
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
       } finally {
         restore()
       }

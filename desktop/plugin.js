@@ -266,20 +266,87 @@ function fenceRefStem(stem) {
 }
 function preserveBareRefPunctuation(text) {
   let lossless = true;
-  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind, raw) => {
+  const edits = [];
+  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind, raw, offset) => {
     if (isFencedRefValue(raw)) return match;
     const trailing = raw.match(/^(.*?)([,.;!?]+)$/);
     if (!trailing) return match;
     const stem = trailing[1];
     const punct = trailing[2];
+    if (raw === "..") {
+      const replacement2 = `@${kind}:\`..\``;
+      edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement2.length });
+      return replacement2;
+    }
     const fenced = fenceRefStem(stem);
     if (!fenced) {
       lossless = false;
       return match;
     }
-    return `@${kind}:${fenced}${punct}`;
+    const replacement = `@${kind}:${fenced}${punct}`;
+    edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length });
+    return replacement;
   });
-  return { text: next, lossless };
+  return { text: next, lossless, edits };
+}
+function predictDesktopHydration(text) {
+  const edits = [];
+  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind, raw, offset) => {
+    const value = isFencedRefValue(raw) ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, "");
+    const fenced = fenceRefStem(value);
+    const replacement = `@${kind}:${fenced ?? `\`${value}\``}`;
+    if (replacement === match) return match;
+    edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length });
+    return replacement;
+  });
+  return { text: next, edits };
+}
+function shiftSpansThroughEdits(spans, edits) {
+  if (edits.length === 0) return spans.map((s) => s.start);
+  return spans.map((span) => {
+    const spanEnd = span.start + span.block.length;
+    let delta = 0;
+    for (const edit of edits) {
+      if (edit.oldEnd <= span.start) {
+        delta += edit.newEnd - edit.oldEnd;
+      } else if (edit.start >= spanEnd) {
+        break;
+      } else {
+        return null;
+      }
+    }
+    return span.start + delta;
+  });
+}
+function mapSpansThroughKnownRewrite(before, after, spans, options = {}) {
+  const { claimed = [], prefixOnly = false } = options;
+  const pre = preserveBareRefPunctuation(before);
+  const hyd = predictDesktopHydration(pre.text);
+  if (prefixOnly) {
+    const prefix = hyd.text.replace(/\n+$/, "");
+    if (!after.startsWith(prefix)) return null;
+    if (prefix.length > 0 && after.length > prefix.length && after[prefix.length] !== "\n") {
+      return null;
+    }
+  } else if (after !== hyd.text) {
+    return null;
+  }
+  const afterPre = shiftSpansThroughEdits(spans, pre.edits);
+  const used = claimed.map((c) => [c.start, c.start + c.block.length]);
+  const overlapsUsed = (start, end) => used.some(([a, b]) => start < b && end > a);
+  return spans.map((span, i) => {
+    const midStart = afterPre[i];
+    if (midStart === null || midStart === void 0) return null;
+    const [finalStart] = shiftSpansThroughEdits([{ start: midStart, block: span.block }], hyd.edits);
+    if (finalStart === null || finalStart === void 0) return null;
+    const finalEnd = finalStart + span.block.length;
+    if (finalStart < 0 || finalEnd > after.length) return null;
+    if (after.slice(finalStart, finalEnd) !== span.block) return null;
+    if (!isLineBoundedAt(after, finalStart, span.block)) return null;
+    if (overlapsUsed(finalStart, finalEnd)) return null;
+    used.push([finalStart, finalEnd]);
+    return finalStart;
+  });
 }
 function canonicalReferences(text) {
   return text.replace(DESKTOP_REFERENCE_TOKEN, (_match, kind, raw) => {
@@ -367,12 +434,13 @@ async function appendQuoteToComposer(address, formattedBlock, onBeforeWrite) {
   if (before === null) return null;
   const safeBefore = preserveBareRefPunctuation(before);
   if (!safeBefore.lossless) return null;
+  const safeBlock = preserveBareRefPunctuation(block);
+  if (!safeBlock.lossless) return null;
   onBeforeWrite?.(before);
-  const safeBlock = preserveBareRefPunctuation(block).text;
-  const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock));
+  const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock.text));
   if (after === null) return null;
   focusComposer(address);
-  return { before, after, span: locateAppendedBlock(after, block) };
+  return { before, after, span: locateAppendedBlock(after, safeBlock.text) };
 }
 
 // src/selection.ts
@@ -1174,12 +1242,12 @@ function followDraft(key, draft, seq, options = {}) {
   }
   let starts;
   if (knownEdit) {
-    starts = reconcileSpans(
-      prev,
-      draft,
-      list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-      { claimed, knownEdit: true }
-    );
+    const spans = list.map((entry) => ({ start: entry.start, block: entry.formattedBlock }));
+    const exact = mapSpansThroughKnownRewrite(prev, draft, spans, {
+      claimed,
+      prefixOnly: claimed.length > 0
+    });
+    starts = exact ?? reconcileSpans(prev, draft, spans, { claimed, knownEdit: true });
   } else {
     starts = new Array(list.length).fill(null);
     const expectedEditor = findComposerEditorForKey(key);
@@ -2088,6 +2156,15 @@ function isMutatingKey(kb) {
   if (kb.key === "Enter") return kb.shiftKey;
   return kb.key.length === 1;
 }
+function isAttachmentDrop(event) {
+  const dt = event.dataTransfer;
+  if (!dt) return false;
+  const types = Array.from(dt.types || []);
+  if (types.includes("application/x-hermes-paths") || types.includes("text/uri-list") || types.includes("Files")) {
+    return true;
+  }
+  return Array.from(dt.items || []).some((item) => item.kind === "file");
+}
 var TRACKED_DRAFT_WATCH_MS = 1e3;
 var TURN_START_EVENT = "message.start";
 function registerQuickQuote(ctx) {
@@ -2341,7 +2418,9 @@ function registerQuickQuote(ctx) {
       (event) => {
         const editor = editorOf(event);
         if (!editor) return;
-        noteOpaqueEdit(editor);
+        if (!isAttachmentDrop(event)) {
+          noteOpaqueEdit(editor);
+        }
         scheduleDraftSync();
       },
       { capture: true }
