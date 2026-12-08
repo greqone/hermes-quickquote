@@ -765,23 +765,320 @@ describe('hermes-quickquote plugin end-to-end', () => {
     expect(__mockComposer.drafts.get('sess-main')).toBe('S')
   })
 
-  it('tracks a quote whose bare file reference lost its sentence period while hydrating', async () => {
+  it('preserves sentence punctuation on a quoted bare file reference and keeps it removable', async () => {
     const h = createHarness()
     disposePlugin = h.dispose
     render(<MainSurface h={h} replyId="refdot" text="Review @file:report.md." />)
     __mockComposer.setDraft.mockImplementation(async (id: string | null, text: string) => {
-      // Desktop: bare `@file:x.` hydrates to a chip that reads back fenced, without the period.
+      // Desktop: bare `@file:x.` hydrates to a chip that strips trailing punctuation,
+      // while fenced ``@file:`x`.`` keeps the period outside the chip.
       __mockComposer.drafts.set(id ?? '', text.replace(/@file:([^\s`]+?)[.,;!?]*(?=\s|$)/g, '@file:`$1`'))
       return true
     })
 
     await selectAndSettle(document.getElementById('refdot')!.firstChild!, 0, 23)
     await click(screen.getByRole('button', { name: 'Quote selected text' }))
-    expect(__mockComposer.drafts.get('sess-main')).toBe('> Review @file:`report.md`\n\n')
+    expect(__mockComposer.drafts.get('sess-main')).toBe('> Review @file:`report.md`.\n\n')
     expect($quotesBySession.get()['sess-main']).toHaveLength(1)
 
     await click(screen.getByRole('button', { name: /Remove quote: Review/ }))
     expect(__mockComposer.drafts.get('sess-main')).toBe('')
+  })
+
+  describe('Wave 4 real-Desktop DOM invariants', () => {
+    // Faithful Desktop rich-editor mirror (reference-kinds.ts + rich-editor.ts):
+    // hydrates bare `@kind:value` (stripping trailing [,.;!?]+ from unfenced values)
+    // into non-editable chip spans, and reads back via `data-ref-text` / `<br>`.
+    const DESKTOP_REF = /@(file|folder|url|image|tool|line|terminal|session):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
+
+    const makeChip = (kind: string, raw: string) => {
+      const head = raw[0]
+      const fenced = raw.length >= 2 && (head === '`' || head === '"' || head === "'") && raw[raw.length - 1] === head
+      const id = fenced ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')
+      const fence = !id.includes('`') ? `\`${id}\`` : !id.includes('"') ? `"${id}"` : `'${id}'`
+      const span = document.createElement('span')
+      span.contentEditable = 'false'
+      span.dataset.refText = `@${kind}:${fence}`
+      span.textContent = id
+      return span
+    }
+
+    const appendDesktopContents = (target: Node, text: string) => {
+      let cursor = 0
+      DESKTOP_REF.lastIndex = 0
+      const appendLines = (chunk: string) => {
+        chunk.split('\n').forEach((line, idx) => {
+          if (idx > 0) target.appendChild(document.createElement('br'))
+          if (line) target.appendChild(document.createTextNode(line))
+        })
+      }
+      for (const m of text.matchAll(DESKTOP_REF)) {
+        const idx = m.index ?? 0
+        appendLines(text.slice(cursor, idx))
+        target.appendChild(makeChip(m[1]!, m[2]!))
+        cursor = idx + m[0].length
+      }
+      appendLines(text.slice(cursor))
+    }
+
+    const paintEditor = (editor: HTMLElement, text: string) => {
+      editor.replaceChildren()
+      appendDesktopContents(editor, text)
+    }
+
+    const readEditor = (node: Node): string => {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent || ''
+      if (node.nodeType !== Node.ELEMENT_NODE) return ''
+      const el = node as HTMLElement
+      if (el.dataset.refText) return el.dataset.refText
+      if (el.tagName === 'BR') return '\n'
+      return Array.from(node.childNodes).map(readEditor).join('')
+    }
+
+    const typeTail = (editor: HTMLElement, text: string): Text => {
+      const endRange = document.createRange()
+      endRange.selectNodeContents(editor)
+      endRange.collapse(false)
+      window.getSelection()!.removeAllRanges()
+      window.getSelection()!.addRange(endRange)
+      fireEvent(editor, new Event('beforeinput', { bubbles: true, cancelable: true }))
+      const node = document.createTextNode(text)
+      editor.append(node)
+      fireEvent.input(editor)
+      return node
+    }
+
+    function mountDesktopComposer(h: ReturnType<typeof createHarness>) {
+      const top = h.composerTop()
+      render(
+        <div data-chat-surface="" data-composer-surface-id="surf-w4" data-composer-target="main">
+          <div data-role="assistant">
+            <p id="w4-reply">Use stable API.</p>
+            <p id="w4-reply-2">Second excerpt.</p>
+          </div>
+          <form>
+            <MockComposerSessionProvider value={{ sessionId: 'sess-w4', storedSessionId: 'sess-w4' }}>
+              {top.render!()}
+            </MockComposerSessionProvider>
+            <div contentEditable="true" id="w4-editor" role="textbox" suppressContentEditableWarning />
+          </form>
+        </div>
+      )
+      const editor = document.getElementById('w4-editor')!
+      const origGetDraft = __mockComposer.getDraft.getMockImplementation()
+      const origSetDraft = __mockComposer.setDraft.getMockImplementation()
+      __mockComposer.getDraft.mockImplementation(async (id?: string | null) =>
+        id === 'sess-w4' ? readEditor(editor) : __mockComposer.drafts.get(id ?? '') ?? ''
+      )
+      __mockComposer.setDraft.mockImplementation(async (id: string | null, text: string) => {
+        if (id === 'sess-w4') {
+          paintEditor(editor, text)
+          return true
+        }
+        __mockComposer.drafts.set(id ?? '', text)
+        return true
+      })
+      return {
+        editor,
+        restore() {
+          if (origGetDraft) __mockComposer.getDraft.mockImplementation(origGetDraft)
+          if (origSetDraft) __mockComposer.setDraft.mockImplementation(origSetDraft)
+        }
+      }
+    }
+
+    it('drops a tracked quote after Ctrl+A + byte-identical paste, while keeping it if only the follow-up is pasted over', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect(readEditor(editor)).toBe('> Use stable API.\n\n')
+        typeTail(editor, 'Follow up')
+        await flushAsync(200)
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+
+        const whole = document.createRange()
+        whole.selectNodeContents(editor)
+        window.getSelection()!.removeAllRanges()
+        window.getSelection()!.addRange(whole)
+        fireEvent.paste(editor)
+        whole.deleteContents()
+        const pastedFrag = document.createDocumentFragment()
+        appendDesktopContents(pastedFrag, '> Use stable API.\n\nFollow up')
+        whole.insertNode(pastedFrag)
+        await flushAsync(1100)
+        expect($quotesBySession.get()['sess-w4']).toBeUndefined()
+        expect(screen.queryByRole('button', { name: /Remove quote/ })).toBeNull()
+        expect(readEditor(editor)).toBe('> Use stable API.\n\nFollow up')
+
+        // Control: byte-identical paste over ONLY "Follow up" keeps the quote tracked & removable.
+        paintEditor(editor, '')
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        const followNode = typeTail(editor, 'Follow up')
+        await flushAsync(200)
+
+        const tailRange = document.createRange()
+        tailRange.setStart(followNode, 0)
+        tailRange.setEnd(followNode, followNode.length)
+        window.getSelection()!.removeAllRanges()
+        window.getSelection()!.addRange(tailRange)
+        fireEvent.paste(editor)
+        tailRange.deleteContents()
+        tailRange.insertNode(document.createTextNode('Follow up'))
+        await flushAsync(1100)
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('Follow up')
+      } finally {
+        restore()
+      }
+    })
+
+    it('never lets ArrowLeft or a prior keystroke authorize Remove on a queue-pencil repaint', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        for (const priorKey of ['ArrowLeft', 'x']) {
+          paintEditor(editor, '')
+          await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+          await click(screen.getByRole('button', { name: 'Quote selected text' }))
+          expect(readEditor(editor)).toBe('> Use stable API.\n\n')
+          window.getSelection()!.removeAllRanges()
+          fireEvent.keyDown(editor, { key: priorKey })
+          if (priorKey === 'x') editor.append(document.createTextNode('x'))
+          // Desktop beginQueuedEdit -> loadIntoComposer -> renderComposerContents (replaceChildren).
+          paintEditor(editor, '> Use stable API.\n\nQueued instructions.')
+          await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+          expect(readEditor(editor)).toBe('> Use stable API.\n\nQueued instructions.')
+          expect($quotesBySession.get()['sess-w4']).toBeUndefined()
+        }
+      } finally {
+        restore()
+      }
+    })
+
+    it('preserves punctuation on user-typed bare @file references across Remove, Clear all, and Quote, and fails closed on unfenceable refs', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        typeTail(editor, 'Check @file:report.md.')
+        await flushAsync(200)
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('Check @file:`report.md`.')
+
+        // Clear all + pre-existing bare reference on Quote append preserve punctuation.
+        editor.replaceChildren(document.createTextNode('See @file:notes.md.'))
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect(readEditor(editor)).toBe('See @file:`notes.md`.\n\n> Use stable API.\n\n')
+
+        await selectAndSettle(document.getElementById('w4-reply-2')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        typeTail(editor, 'Tail @file:end.md!')
+        await flushAsync(200)
+        await click(screen.getByRole('button', { name: 'Clear all' }))
+        expect(readEditor(editor)).toBe('See @file:`notes.md`.\n\nTail @file:`end.md`!')
+
+        // Unfenceable `@file:.` -> Remove refuses destructive rewrite rather than stripping the period.
+        paintEditor(editor, '')
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        typeTail(editor, 'Keep @file:.')
+        await flushAsync(200)
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('> Use stable API.\n\nKeep @file:.')
+      } finally {
+        restore()
+      }
+    })
+
+    it('keeps unrelated quotes tracked and removable after a mouse-clicked @file completion below or above the quote', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        const triggerText = typeTail(editor, '@rep')
+        await flushAsync(300) // settle past 160ms debounce
+
+        // Desktop replaceBeforeCaret replaces `@rep` in place with chip + space, emitting NO input event.
+        const r = document.createRange()
+        r.setStart(triggerText, 0)
+        r.setEnd(triggerText, 4)
+        r.deleteContents()
+        const chipFrag = document.createDocumentFragment()
+        chipFrag.append(makeChip('file', 'report.md'), document.createTextNode(' '))
+        r.insertNode(chipFrag)
+
+        await flushAsync(1100) // watchdog
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('@file:`report.md` ')
+
+        // Mouse-clicked `@file` completion ABOVE the quote shifts its offset and keeps it removable.
+        paintEditor(editor, '')
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        const topTrigger = document.createTextNode('@rep')
+        fireEvent(editor, new Event('beforeinput', { bubbles: true, cancelable: true }))
+        editor.insertBefore(document.createElement('br'), editor.firstChild)
+        editor.insertBefore(document.createElement('br'), editor.firstChild)
+        editor.insertBefore(topTrigger, editor.firstChild)
+        fireEvent.input(editor)
+        await flushAsync(300)
+
+        const rAbove = document.createRange()
+        rAbove.setStart(topTrigger, 0)
+        rAbove.setEnd(topTrigger, 4)
+        rAbove.deleteContents()
+        const chipAbove = document.createDocumentFragment()
+        chipAbove.append(makeChip('file', 'report.md'), document.createTextNode(' '))
+        rAbove.insertNode(chipAbove)
+
+        await flushAsync(1100)
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('@file:`report.md` ')
+      } finally {
+        restore()
+      }
+    })
+  })
+
+  it('drops unanchored fallback spans on byte-identical paste and ignores ArrowLeft before an unobserved repaint', async () => {
+    const h = createHarness()
+    disposePlugin = h.dispose
+    render(
+      <>
+        <MainSurface h={h} replyId="fb-w4" text="Use stable API." />
+        <div contentEditable="true" id="fb-editor" suppressContentEditableWarning />
+      </>
+    )
+
+    // Byte-identical paste in Mode 2 (no DOM editor inside MainSurface).
+    await selectAndSettle(document.getElementById('fb-w4')!.firstChild!, 0, 15)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    const same = __mockComposer.drafts.get('sess-main')!
+    userTypes('sess-main', same, { opaque: true })
+    await flushAsync(1100)
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
+
+    // ArrowLeft must NOT record a local hint that authorizes a subsequent unobserved repaint.
+    __mockComposer.drafts.set('sess-main', '')
+    await selectAndSettle(document.getElementById('fb-w4')!.firstChild!, 0, 15)
+    await click(screen.getByRole('button', { name: 'Quote selected text' }))
+    fireEvent.keyDown(document.getElementById('fb-editor')!, { key: 'ArrowLeft' })
+    __mockComposer.drafts.set('sess-main', '> Use stable API.\n\nQueued prompt.')
+    await flushAsync(1100)
+    expect($quotesBySession.get()['sess-main']).toBeUndefined()
   })
 
   it('quotes into a popped-out composer (host re-parented to document.body)', async () => {

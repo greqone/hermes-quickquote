@@ -13,6 +13,7 @@ import {
 import { clearTrackedQuotes, copySelectionAsQuote, quoteSelection, syncAllTrackedSessions } from './actions'
 import { ComposerQuoteSurface } from './components/ComposerQuoteStrip'
 import { QuickQuoteSettingsPage } from './components/SettingsPage'
+import { selectionOffsetsInEditor } from './editor-dom'
 import { fallbackTranslate, LOCALE_BUNDLES, PLUGIN_ID } from './i18n'
 import { captureValidSelection, composerSurfaceIdOf } from './selection'
 import { DEFAULT_QUOTE_COMBO } from './shortcut'
@@ -23,6 +24,7 @@ import {
   ensurePopoverHostForSelection,
   hasAnyTrackedQuotes,
   initStorage,
+  invalidateEditorAnchors,
   noteComposerEdit,
   rememberCapturedSelection,
   resetAllState,
@@ -62,6 +64,18 @@ function selectionReplacement(): { length?: number; opaque?: boolean } {
   const text = selection.toString()
   return text.includes('\n') ? { opaque: true } : { length: Math.max(1, text.length) }
 }
+/**
+ * True only for keyboard events that can mutate composer text directly without
+ * replacing the whole draft. Caret-navigation keys, modifiers, Escape, plain
+ * Enter, and non-undo shortcuts never count as local edit provenance.
+ */
+function isMutatingKey(kb: KeyboardEvent): boolean {
+  if (kb.ctrlKey || kb.metaKey || kb.altKey) return false
+  if (kb.key === 'Backspace' || kb.key === 'Delete') return true
+  if (kb.key === 'Enter') return kb.shiftKey
+  return kb.key.length === 1
+}
+
 /**
  * Safety net while quotes are tracked: a queued send clears the composer only
  * when the gateway accepts it, which no plugin event reports, so the strip
@@ -293,54 +307,111 @@ function registerQuickQuote(ctx: PluginContext): void {
       }
     })
 
-    // Edit provenance (see state.ts `noteComposerEdit`): observed in the
-    // capture phase, before Desktop's handlers change the composer DOM.
-    const editorOf = (event: Event): Element | null => {
+    // Edit provenance & pre-edit DOM anchor invalidation: observed in the
+    // capture phase, before Desktop's handlers mutate the composer DOM.
+    const editorOf = (event: Event): HTMLElement | null => {
       const target = event.target instanceof Element ? event.target : null
-      return target?.closest('[contenteditable="true"], textarea') ?? null
+      return (target?.closest('[contenteditable="true"], textarea') as HTMLElement | null) ?? null
     }
-    const inEditor = (event: Event) => editorOf(event) !== null
     // Stamp each edit with its chat surface so only that session's draft change is explained by it.
-    const noteEdit = (event: Event, hint: { length?: number; opaque?: boolean }) =>
-      noteComposerEdit({ ...hint, surfaceId: composerSurfaceIdOf(editorOf(event) as HTMLElement | null) })
-    const noteSelectionEdit = (event: Event) => noteEdit(event, selectionReplacement())
+    const noteEdit = (editor: HTMLElement, hint: { length?: number; opaque?: boolean }) =>
+      noteComposerEdit({ ...hint, surfaceId: composerSurfaceIdOf(editor) })
+
+    const noteSelectionEdit = (editor: HTMLElement) => {
+      if (editor.tagName !== 'TEXTAREA') {
+        const ranges = selectionOffsetsInEditor(editor, window.getSelection?.() ?? null)
+        if (ranges === null) invalidateEditorAnchors(editor, 'all')
+        else if (ranges.length > 0) invalidateEditorAnchors(editor, ranges)
+      }
+      noteEdit(editor, selectionReplacement())
+    }
+
+    const noteOpaqueEdit = (editor: HTMLElement) => {
+      if (editor.tagName !== 'TEXTAREA') invalidateEditorAnchors(editor, 'all')
+      noteEdit(editor, { opaque: true })
+    }
 
     ctx.addEventListener(
       document,
       'beforeinput',
       (event: Event) => {
-        if (!inEditor(event)) return
+        const editor = editorOf(event)
+        if (!editor) return
         const inputType = (event as InputEvent).inputType ?? ''
-        if (OPAQUE_INPUT_TYPES.has(inputType)) noteEdit(event, { opaque: true })
-        else noteSelectionEdit(event)
+        if (OPAQUE_INPUT_TYPES.has(inputType)) noteOpaqueEdit(editor)
+        else noteSelectionEdit(editor)
       },
       { capture: true }
     )
-    ctx.addEventListener(document, 'paste', (event: Event) => inEditor(event) && noteSelectionEdit(event), {
-      capture: true
-    })
-    ctx.addEventListener(document, 'cut', (event: Event) => inEditor(event) && noteSelectionEdit(event), {
-      capture: true
-    })
-    ctx.addEventListener(document, 'drop', (event: Event) => inEditor(event) && noteEdit(event, { opaque: true }), {
-      capture: true
-    })
+    ctx.addEventListener(
+      document,
+      'paste',
+      (event: Event) => {
+        const editor = editorOf(event)
+        if (!editor) return
+        noteSelectionEdit(editor)
+        scheduleDraftSync()
+      },
+      { capture: true }
+    )
+    ctx.addEventListener(
+      document,
+      'cut',
+      (event: Event) => {
+        const editor = editorOf(event)
+        if (!editor) return
+        noteSelectionEdit(editor)
+        scheduleDraftSync()
+      },
+      { capture: true }
+    )
+    ctx.addEventListener(
+      document,
+      'drop',
+      (event: Event) => {
+        const editor = editorOf(event)
+        if (!editor) return
+        noteOpaqueEdit(editor)
+        scheduleDraftSync()
+      },
+      { capture: true }
+    )
+    ctx.addEventListener(
+      document,
+      'compositionstart',
+      (event: Event) => {
+        const editor = editorOf(event)
+        if (!editor) return
+        const sel = window.getSelection?.()
+        if (sel && !sel.isCollapsed) noteSelectionEdit(editor)
+      },
+      { capture: true }
+    )
     ctx.addEventListener(
       document,
       'keydown',
       (event: Event) => {
-        if (!inEditor(event)) return
+        const editor = editorOf(event)
+        if (!editor) return
         const kb = event as KeyboardEvent
         const key = kb.key.toLowerCase()
         // Desktop owns undo / redo and repaints whole snapshots.
         const undoRedo = (kb.ctrlKey || kb.metaKey) && !kb.altKey && (key === 'z' || (key === 'y' && !kb.shiftKey))
-        // Other keyboard edits Desktop paints itself (completions, chip commits) are local to the caret.
-        noteEdit(event, undoRedo ? { opaque: true } : { length: 0 })
+        if (undoRedo) {
+          noteOpaqueEdit(editor)
+          scheduleDraftSync()
+          return
+        }
+        // Only genuinely mutating keys record a local edit; caret navigation
+        // (ArrowLeft/Right/Home/End), Escape, plain Enter, and shortcuts never do.
+        if (isMutatingKey(kb)) {
+          noteSelectionEdit(editor)
+        }
       },
       { capture: true }
     )
-    // Repaints Desktop does on its own (queue edit, restore, voice, a clicked
-    // completion) record no edit; a change with no recorded edit is opaque.
+    // Repaints Desktop does on its own (queue edit, restore, history browse)
+    // replace the editor's children (detaching DOM anchors) and record no edit.
 
     // Keep the strip honest while the user edits a draft by hand.
     ctx.addEventListener(document, 'input', (event: Event) => {

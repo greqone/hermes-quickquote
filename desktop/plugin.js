@@ -203,7 +203,10 @@ function reconcileSpans(prev, next, spans, options = {}) {
   const { claimed = [], knownEdit = false, replacedLength = 0, opaque = false } = options;
   const validate = (starts) => starts.map((start, i) => start !== null && isLineBoundedAt(next, start, spans[i].block) ? start : null);
   const primary = diffDrafts(prev, next);
-  if (!primary) return validate(spans.map((span) => span.start));
+  if (!primary) {
+    if (!knownEdit && (opaque || replacedLength > 0)) return spans.map(() => null);
+    return validate(spans.map((span) => span.start));
+  }
   if (!knownEdit && opaque) return spans.map(() => null);
   if (knownEdit) {
     const result = shiftThroughEdit(spans, primary);
@@ -248,12 +251,39 @@ function removeSpanWithEdit(draft, start, length) {
 function removeSpan(draft, start, length) {
   return removeSpanWithEdit(draft, start, length).text;
 }
-var REFERENCE_TOKEN = /@([a-z]+):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g;
+var DESKTOP_REFERENCE_TOKEN = /@(file|folder|url|image|tool|line|terminal|session):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g;
+function isFencedRefValue(raw) {
+  if (raw.length < 2) return false;
+  const head = raw[0];
+  return (head === "`" || head === '"' || head === "'") && raw[raw.length - 1] === head;
+}
+function fenceRefStem(stem) {
+  if (stem.length === 0) return null;
+  if (!stem.includes("`")) return `\`${stem}\``;
+  if (!stem.includes('"')) return `"${stem}"`;
+  if (!stem.includes("'")) return `'${stem}'`;
+  return null;
+}
+function preserveBareRefPunctuation(text) {
+  let lossless = true;
+  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind, raw) => {
+    if (isFencedRefValue(raw)) return match;
+    const trailing = raw.match(/^(.*?)([,.;!?]+)$/);
+    if (!trailing) return match;
+    const stem = trailing[1];
+    const punct = trailing[2];
+    const fenced = fenceRefStem(stem);
+    if (!fenced) {
+      lossless = false;
+      return match;
+    }
+    return `@${kind}:${fenced}${punct}`;
+  });
+  return { text: next, lossless };
+}
 function canonicalReferences(text) {
-  return text.replace(REFERENCE_TOKEN, (_match, kind, raw) => {
-    const head = raw[0];
-    const fenced = raw.length >= 2 && (head === "`" || head === '"' || head === "'") && raw[raw.length - 1] === head;
-    return `@${kind}:${fenced ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, "")}`;
+  return text.replace(DESKTOP_REFERENCE_TOKEN, (_match, kind, raw) => {
+    return `@${kind}:${isFencedRefValue(raw) ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, "")}`;
   });
 }
 function locateAppendedBlock(readback, block) {
@@ -262,7 +292,11 @@ function locateAppendedBlock(readback, block) {
   const lines = trimmed.split("\n");
   if (lines.length < lineCount) return null;
   const candidate = lines.slice(-lineCount).join("\n");
-  if (candidate !== block && canonicalReferences(candidate) !== canonicalReferences(block)) return null;
+  const preserved = preserveBareRefPunctuation(block).text;
+  const canonCandidate = canonicalReferences(candidate);
+  if (candidate !== block && candidate !== preserved && canonCandidate !== canonicalReferences(block) && canonCandidate !== canonicalReferences(preserved)) {
+    return null;
+  }
   return { start: trimmed.length - candidate.length, block: candidate };
 }
 function createQuotePreview(raw, maxChars = PREVIEW_MAX_CHARS) {
@@ -326,12 +360,16 @@ function focusComposer(address) {
   } catch {
   }
 }
-async function appendQuoteToComposer(address, formattedBlock) {
+async function appendQuoteToComposer(address, formattedBlock, onBeforeWrite) {
   const block = formattedBlock.trim();
   if (!block) return null;
   const before = await readComposerDraft(address);
   if (before === null) return null;
-  const after = await writeComposerDraft(address, composeDraftWithQuote(before, block));
+  const safeBefore = preserveBareRefPunctuation(before);
+  if (!safeBefore.lossless) return null;
+  onBeforeWrite?.(before);
+  const safeBlock = preserveBareRefPunctuation(block).text;
+  const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock));
   if (after === null) return null;
   focusComposer(address);
   return { before, after, span: locateAppendedBlock(after, block) };
@@ -566,6 +604,190 @@ function composerTargetOf(el) {
 
 // src/state.ts
 import { atom, host as host2 } from "@hermes/plugin-sdk";
+
+// src/editor-dom.ts
+var EDITOR_SELECTOR = '[contenteditable="true"]';
+var MESSAGE_ANCESTOR_SELECTOR = "[data-role], [data-message-id]";
+var COMPOSER_ROOT_SELECTOR = "[data-composer-owner], [data-composer-surface-id], [data-composer-target]";
+function findComposerEditor(marker) {
+  if (!marker || !marker.isConnected) return null;
+  const pickUnique = (root) => {
+    if (!root) return null;
+    const all = Array.from(root.querySelectorAll(EDITOR_SELECTOR)).filter(
+      (el) => !el.closest(MESSAGE_ANCESTOR_SELECTOR)
+    );
+    if (all.length === 1) return all[0];
+    if (all.length > 1) {
+      const textboxes = all.filter((el) => el.getAttribute("role") === "textbox");
+      if (textboxes.length === 1) return textboxes[0];
+    }
+    return null;
+  };
+  return pickUnique(marker.closest("form")) ?? pickUnique(marker.closest(COMPOSER_ROOT_SELECTOR));
+}
+function walkEditorSegments(editor) {
+  const out = [];
+  let pos = 0;
+  const visit = (node, isRoot) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node.textContent || "";
+      if (text.length > 0) {
+        out.push({ node, start: pos, end: pos + text.length, text, kind: "text" });
+        pos += text.length;
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node;
+    if (el.dataset.refText) {
+      const text = el.dataset.refText;
+      out.push({ node: el, start: pos, end: pos + text.length, text, kind: "ref" });
+      pos += text.length;
+      return;
+    }
+    if (isRoot && el.childNodes.length === 1 && el.firstChild?.nodeName === "BR") {
+      return;
+    }
+    if (el.tagName === "BR") {
+      out.push({ node: el, start: pos, end: pos + 1, text: "\n", kind: "br" });
+      pos += 1;
+      return;
+    }
+    const beforeLen = pos;
+    for (const child of Array.from(node.childNodes)) {
+      visit(child, false);
+    }
+    const block = el.tagName === "DIV" || el.tagName === "P";
+    if (block && !isRoot && pos > beforeLen) {
+      out.push({ node: el, start: pos, end: pos + 1, text: "\n", kind: "block-break" });
+      pos += 1;
+    }
+  };
+  visit(editor, true);
+  return out;
+}
+function captureDomAnchor(editor, draft, start, block) {
+  if (!editor || !editor.isConnected || !block) return null;
+  const segments = walkEditorSegments(editor);
+  if (segments.map((s) => s.text).join("") !== draft) return null;
+  const end = start + block.length;
+  const owned = segments.filter((s) => s.end > start && s.start < end);
+  if (owned.length === 0) return null;
+  if (owned[0].start !== start || owned[owned.length - 1].end !== end) return null;
+  if (owned.map((s) => s.text).join("") !== block) return null;
+  return {
+    editor,
+    nodes: owned.map((s) => ({ node: s.node, expectedText: s.text, kind: s.kind })),
+    invalidated: false
+  };
+}
+function locateAnchorInSegments(anchor, segments) {
+  if (anchor.invalidated || anchor.nodes.length === 0) return null;
+  const first = anchor.nodes[0];
+  const idx0 = segments.findIndex((s) => s.node === first.node && s.kind === first.kind);
+  if (idx0 === -1) return null;
+  for (let i = 0; i < anchor.nodes.length; i += 1) {
+    const seg = segments[idx0 + i];
+    const exp = anchor.nodes[i];
+    if (!seg || seg.node !== exp.node || seg.kind !== exp.kind || seg.text !== exp.expectedText) {
+      return null;
+    }
+  }
+  return {
+    start: segments[idx0].start,
+    end: segments[idx0 + anchor.nodes.length - 1].end
+  };
+}
+function resolveDomAnchor(anchor, draft, expectedEditor, block) {
+  if (anchor.invalidated || !anchor.editor.isConnected) return null;
+  if (!expectedEditor || expectedEditor !== anchor.editor) return null;
+  const segments = walkEditorSegments(anchor.editor);
+  if (segments.map((s) => s.text).join("") !== draft) return null;
+  const range = locateAnchorInSegments(anchor, segments);
+  if (!range || range.end - range.start !== block.length) return null;
+  if (!isLineBoundedAt(draft, range.start, block)) return null;
+  return range.start;
+}
+function offsetInEditor(editor, target, targetOffset) {
+  if (target !== editor && !editor.contains(target)) return null;
+  let pos = 0;
+  let found = null;
+  const visit = (node, isRoot) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = (node.textContent || "").length;
+      if (node === target) {
+        found = pos + Math.max(0, Math.min(targetOffset, len));
+        return true;
+      }
+      pos += len;
+      return false;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const el = node;
+    if (el.dataset.refText) {
+      const len = el.dataset.refText.length;
+      if (node === target) {
+        found = targetOffset <= 0 ? pos : pos + len;
+        return true;
+      }
+      if (el.contains(target)) {
+        return true;
+      }
+      pos += len;
+      return false;
+    }
+    if (isRoot && el.childNodes.length === 1 && el.firstChild?.nodeName === "BR") {
+      if (node === target || el.contains(target)) {
+        found = 0;
+        return true;
+      }
+      return false;
+    }
+    if (el.tagName === "BR") {
+      if (node === target) {
+        found = targetOffset <= 0 ? pos : pos + 1;
+        return true;
+      }
+      pos += 1;
+      return false;
+    }
+    const beforeLen = pos;
+    const children = el.childNodes;
+    for (let i = 0; i < children.length; i += 1) {
+      if (node === target && i === targetOffset) {
+        found = pos;
+        return true;
+      }
+      if (visit(children[i], false)) return true;
+    }
+    if (node === target && targetOffset >= children.length) {
+      found = pos;
+      return true;
+    }
+    const block = el.tagName === "DIV" || el.tagName === "P";
+    if (block && !isRoot && pos > beforeLen) {
+      pos += 1;
+    }
+    return false;
+  };
+  visit(editor, true);
+  return found;
+}
+function selectionOffsetsInEditor(editor, selection) {
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return [];
+  const ranges = [];
+  for (let i = 0; i < selection.rangeCount; i += 1) {
+    const range = selection.getRangeAt(i);
+    if (range.collapsed) continue;
+    const start = offsetInEditor(editor, range.startContainer, range.startOffset);
+    const end = offsetInEditor(editor, range.endContainer, range.endOffset);
+    if (start === null || end === null || end < start) return null;
+    if (end > start) ranges.push({ start, end });
+  }
+  return ranges;
+}
+
+// src/state.ts
 function surfaceVisible(surface) {
   try {
     return surface.isVisible();
@@ -604,6 +826,62 @@ function surfaceIdOf(surface) {
     return null;
   }
 }
+function surfaceEditorOf(surface) {
+  try {
+    return surface.getEditor?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+function findComposerEditorForKey(key) {
+  let found = null;
+  for (const surface of mountedSurfaces.values()) {
+    if (sessionKeyForComposer(surface) !== key) continue;
+    if (found) return null;
+    found = surface;
+  }
+  return found ? surfaceEditorOf(found) : null;
+}
+var trackedAnchors = /* @__PURE__ */ new Map();
+function dropAnchors(entries) {
+  if (!entries) return;
+  for (const entry of entries) {
+    trackedAnchors.delete(entry.id);
+  }
+}
+function captureAnchorsForKey(key, draft, entries) {
+  const editor = findComposerEditorForKey(key);
+  for (const entry of entries) {
+    const anchor = captureDomAnchor(editor, draft, entry.start, entry.formattedBlock);
+    if (anchor) trackedAnchors.set(entry.id, anchor);
+    else trackedAnchors.delete(entry.id);
+  }
+}
+function invalidateEditorAnchors(editor, ranges) {
+  let hasOnEditor = false;
+  for (const anchor of trackedAnchors.values()) {
+    if (anchor.editor === editor && !anchor.invalidated) {
+      hasOnEditor = true;
+      break;
+    }
+  }
+  if (!hasOnEditor) return;
+  if (ranges === "all") {
+    for (const anchor of trackedAnchors.values()) {
+      if (anchor.editor === editor) anchor.invalidated = true;
+    }
+    return;
+  }
+  if (ranges.length === 0) return;
+  const segments = walkEditorSegments(editor);
+  for (const anchor of trackedAnchors.values()) {
+    if (anchor.editor !== editor || anchor.invalidated) continue;
+    const span = locateAnchorInSegments(anchor, segments);
+    if (!span || ranges.some((r) => r.start < span.end && span.start < r.end)) {
+      anchor.invalidated = true;
+    }
+  }
+}
 var MAX_EDIT_HINTS = 512;
 var editSeq = 0;
 var editHints = [];
@@ -635,8 +913,12 @@ function currentEditSeq() {
 function editsSince(key, sinceSeq) {
   const own = surfaceIdsForKey(key);
   const applicable = editHints.filter((h) => h.seq > sinceSeq && (h.surfaceId === null || own.has(h.surfaceId)));
-  const opaque = applicable.length === 0 || applicable.some((h) => h.opaque);
-  return { replacedLength: opaque ? 0 : applicable.reduce((sum, h) => sum + h.length, 0), opaque };
+  const hasOpaque = applicable.some((h) => h.opaque);
+  return {
+    hasHints: applicable.length > 0,
+    hasOpaque,
+    replacedLength: hasOpaque ? 0 : applicable.reduce((sum, h) => sum + h.length, 0)
+  };
 }
 function pruneEditHints() {
   if (trackedSeqs.size === 0) {
@@ -865,6 +1147,13 @@ function keyOf(stripKeyOrSessionId) {
 }
 function setSessionEntries(key, list) {
   const currentMap = $quotesBySession.get();
+  const prevList = currentMap[key];
+  if (prevList && prevList.length > 0) {
+    const kept = new Set(list.map((e) => e.id));
+    for (const entry of prevList) {
+      if (!kept.has(entry.id)) trackedAnchors.delete(entry.id);
+    }
+  }
   const nextMap = { ...currentMap };
   if (list.length === 0) {
     delete nextMap[key];
@@ -883,13 +1172,43 @@ function followDraft(key, draft, seq, options = {}) {
     setTrackedDraft(key, draft, seq);
     return list;
   }
-  const edits = knownEdit || prev === draft ? null : editsSince(key, prevSeq);
-  const starts = reconcileSpans(
-    prev,
-    draft,
-    list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-    { claimed, knownEdit, replacedLength: edits?.replacedLength ?? 0, opaque: edits?.opaque ?? false }
-  );
+  let starts;
+  if (knownEdit) {
+    starts = reconcileSpans(
+      prev,
+      draft,
+      list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
+      { claimed, knownEdit: true }
+    );
+  } else {
+    starts = new Array(list.length).fill(null);
+    const expectedEditor = findComposerEditorForKey(key);
+    const unanchoredIndices = [];
+    list.forEach((entry, i) => {
+      const anchor = trackedAnchors.get(entry.id);
+      if (anchor) {
+        starts[i] = resolveDomAnchor(anchor, draft, expectedEditor, entry.formattedBlock);
+      } else {
+        unanchoredIndices.push(i);
+      }
+    });
+    if (unanchoredIndices.length > 0) {
+      const edits = editsSince(key, prevSeq);
+      const opaque = edits.hasOpaque || prev !== draft && !edits.hasHints;
+      const fallbackStarts = reconcileSpans(
+        prev,
+        draft,
+        unanchoredIndices.map((idx) => {
+          const entry = list[idx];
+          return { start: entry.start, block: entry.formattedBlock };
+        }),
+        { replacedLength: edits.replacedLength, opaque }
+      );
+      unanchoredIndices.forEach((idx, j) => {
+        starts[idx] = fallbackStarts[j] ?? null;
+      });
+    }
+  }
   const next = [];
   list.forEach((entry, i) => {
     const start = starts[i];
@@ -904,7 +1223,9 @@ function followDraft(key, draft, seq, options = {}) {
 }
 function recordQuoteForSession(stripKeyOrSessionId, payload) {
   const key = keyOf(stripKeyOrSessionId);
-  followDraft(key, payload.before, payload.seq);
+  if (!payload.beforeSynced) {
+    followDraft(key, payload.before, payload.seq);
+  }
   const existing = followDraft(key, payload.after, payload.seq, { claimed: [payload.span], knownEdit: true });
   const preview = createQuotePreview(payload.rawText);
   entryCounter += 1;
@@ -919,21 +1240,27 @@ function recordQuoteForSession(stripKeyOrSessionId, payload) {
     createdAt: Date.now(),
     start: payload.span.start
   };
+  const combined = [...existing, entry];
+  const evicted = combined.length > MAX_QUOTES_PER_SESSION ? combined.slice(0, combined.length - MAX_QUOTES_PER_SESSION) : [];
+  const finalList = combined.slice(-MAX_QUOTES_PER_SESSION);
+  dropAnchors(evicted);
   const currentMap = $quotesBySession.get();
   const nextMap = {
     ...currentMap,
-    [key]: [...existing, entry].slice(-MAX_QUOTES_PER_SESSION)
+    [key]: finalList
   };
   setTrackedDraft(key, payload.after, payload.seq);
   const keys = Object.keys(nextMap);
   if (keys.length > MAX_TRACKED_SESSIONS) {
     const oldestKey = keys.find((k) => k !== key);
     if (oldestKey) {
+      dropAnchors(nextMap[oldestKey]);
       delete nextMap[oldestKey];
       forgetTrackedDraft(oldestKey);
     }
   }
   $quotesBySession.set(nextMap);
+  captureAnchorsForKey(key, payload.after, finalList);
   return entry;
 }
 function clearSessionQuotes(stripKeyOrSessionId) {
@@ -957,13 +1284,15 @@ function commitTrackedDraft(stripKeyOrSessionId, edited, survivors, painted, seq
   setSessionEntries(key, survivors);
   if (survivors.length === 0) return;
   setTrackedDraft(key, edited, seq);
-  followDraft(key, painted, seq, { knownEdit: true });
+  const finalList = followDraft(key, painted, seq, { knownEdit: true });
+  captureAnchorsForKey(key, painted, finalList);
 }
 function resetAllState() {
   bumpPluginGeneration();
   boundStorage = null;
   lastCapturedSnapshot = null;
   mountedSurfaces.clear();
+  trackedAnchors.clear();
   trackedDrafts.clear();
   trackedSeqs.clear();
   editHints = [];
@@ -1021,7 +1350,11 @@ async function quoteSelection(explicit) {
       return false;
     }
     const seq = currentEditSeq();
-    const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock);
+    const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock, (before) => {
+      if (gen === getPluginGeneration()) {
+        syncTrackedQuotes(dest.stripKey, before, seq);
+      }
+    });
     if (!result || gen !== getPluginGeneration()) {
       return false;
     }
@@ -1033,7 +1366,8 @@ async function quoteSelection(explicit) {
         before: result.before,
         after: result.after,
         span: result.span,
-        seq
+        seq,
+        beforeSynced: true
       });
     } else {
       syncTrackedQuotes(dest.stripKey, result.after, seq);
@@ -1112,7 +1446,9 @@ async function removeTrackedQuote(stripKeyOrSessionId, entry, composerAddress) {
     const target = survivors.find((item) => item.id === entry.id);
     if (!target) return true;
     const { text, edit } = removeSpanWithEdit(draft, target.start, target.formattedBlock.length);
-    const after = await writeComposerDraft(address, text);
+    const safe = preserveBareRefPunctuation(text);
+    if (!safe.lossless) return false;
+    const after = await writeComposerDraft(address, safe.text);
     if (after === null || gen !== getPluginGeneration()) return false;
     const rest = survivors.filter((item) => item.id !== entry.id);
     const shifted = shiftThroughEdit(
@@ -1150,7 +1486,9 @@ async function clearTrackedQuotes(stripKeyOrSessionId, composerAddress) {
     for (const item of [...survivors].sort((x, y) => y.start - x.start)) {
       next = removeSpan(next, item.start, item.formattedBlock.length);
     }
-    const after = await writeComposerDraft(address, next);
+    const safe = preserveBareRefPunctuation(next);
+    if (!safe.lossless) return false;
+    const after = await writeComposerDraft(address, safe.text);
     if (after === null || gen !== getPluginGeneration()) return false;
     clearSessionQuotes(key);
     focusComposer(address);
@@ -1549,6 +1887,7 @@ function ComposerQuoteSurface() {
       // (Desktop floating-surface.tsx), so cache nothing.
       getSurfaceId: () => composerSurfaceIdOf(markerRef.current),
       getComposerTarget: () => composerTargetOf(markerRef.current),
+      getEditor: () => findComposerEditor(markerRef.current),
       sessionId: session.sessionId,
       storedSessionId: session.storedSessionId,
       isVisible: () => isMarkerVisible(markerRef.current)
@@ -1742,6 +2081,12 @@ function selectionReplacement() {
   }
   const text = selection.toString();
   return text.includes("\n") ? { opaque: true } : { length: Math.max(1, text.length) };
+}
+function isMutatingKey(kb) {
+  if (kb.ctrlKey || kb.metaKey || kb.altKey) return false;
+  if (kb.key === "Backspace" || kb.key === "Delete") return true;
+  if (kb.key === "Enter") return kb.shiftKey;
+  return kb.key.length === 1;
 }
 var TRACKED_DRAFT_WATCH_MS = 1e3;
 var TURN_START_EVENT = "message.start";
@@ -1943,38 +2288,92 @@ function registerQuickQuote(ctx) {
       const target = event.target instanceof Element ? event.target : null;
       return target?.closest('[contenteditable="true"], textarea') ?? null;
     };
-    const inEditor = (event) => editorOf(event) !== null;
-    const noteEdit = (event, hint) => noteComposerEdit({ ...hint, surfaceId: composerSurfaceIdOf(editorOf(event)) });
-    const noteSelectionEdit = (event) => noteEdit(event, selectionReplacement());
+    const noteEdit = (editor, hint) => noteComposerEdit({ ...hint, surfaceId: composerSurfaceIdOf(editor) });
+    const noteSelectionEdit = (editor) => {
+      if (editor.tagName !== "TEXTAREA") {
+        const ranges = selectionOffsetsInEditor(editor, window.getSelection?.() ?? null);
+        if (ranges === null) invalidateEditorAnchors(editor, "all");
+        else if (ranges.length > 0) invalidateEditorAnchors(editor, ranges);
+      }
+      noteEdit(editor, selectionReplacement());
+    };
+    const noteOpaqueEdit = (editor) => {
+      if (editor.tagName !== "TEXTAREA") invalidateEditorAnchors(editor, "all");
+      noteEdit(editor, { opaque: true });
+    };
     ctx.addEventListener(
       document,
       "beforeinput",
       (event) => {
-        if (!inEditor(event)) return;
+        const editor = editorOf(event);
+        if (!editor) return;
         const inputType = event.inputType ?? "";
-        if (OPAQUE_INPUT_TYPES.has(inputType)) noteEdit(event, { opaque: true });
-        else noteSelectionEdit(event);
+        if (OPAQUE_INPUT_TYPES.has(inputType)) noteOpaqueEdit(editor);
+        else noteSelectionEdit(editor);
       },
       { capture: true }
     );
-    ctx.addEventListener(document, "paste", (event) => inEditor(event) && noteSelectionEdit(event), {
-      capture: true
-    });
-    ctx.addEventListener(document, "cut", (event) => inEditor(event) && noteSelectionEdit(event), {
-      capture: true
-    });
-    ctx.addEventListener(document, "drop", (event) => inEditor(event) && noteEdit(event, { opaque: true }), {
-      capture: true
-    });
+    ctx.addEventListener(
+      document,
+      "paste",
+      (event) => {
+        const editor = editorOf(event);
+        if (!editor) return;
+        noteSelectionEdit(editor);
+        scheduleDraftSync();
+      },
+      { capture: true }
+    );
+    ctx.addEventListener(
+      document,
+      "cut",
+      (event) => {
+        const editor = editorOf(event);
+        if (!editor) return;
+        noteSelectionEdit(editor);
+        scheduleDraftSync();
+      },
+      { capture: true }
+    );
+    ctx.addEventListener(
+      document,
+      "drop",
+      (event) => {
+        const editor = editorOf(event);
+        if (!editor) return;
+        noteOpaqueEdit(editor);
+        scheduleDraftSync();
+      },
+      { capture: true }
+    );
+    ctx.addEventListener(
+      document,
+      "compositionstart",
+      (event) => {
+        const editor = editorOf(event);
+        if (!editor) return;
+        const sel = window.getSelection?.();
+        if (sel && !sel.isCollapsed) noteSelectionEdit(editor);
+      },
+      { capture: true }
+    );
     ctx.addEventListener(
       document,
       "keydown",
       (event) => {
-        if (!inEditor(event)) return;
+        const editor = editorOf(event);
+        if (!editor) return;
         const kb = event;
         const key = kb.key.toLowerCase();
         const undoRedo = (kb.ctrlKey || kb.metaKey) && !kb.altKey && (key === "z" || key === "y" && !kb.shiftKey);
-        noteEdit(event, undoRedo ? { opaque: true } : { length: 0 });
+        if (undoRedo) {
+          noteOpaqueEdit(editor);
+          scheduleDraftSync();
+          return;
+        }
+        if (isMutatingKey(kb)) {
+          noteSelectionEdit(editor);
+        }
       },
       { capture: true }
     );

@@ -1,6 +1,11 @@
 import { host } from '@hermes/plugin-sdk'
 
-import { composeDraftWithQuote, locateAppendedBlock, type TrackedSpan } from './format'
+import {
+  composeDraftWithQuote,
+  locateAppendedBlock,
+  preserveBareRefPunctuation,
+  type TrackedSpan
+} from './format'
 
 const sessionQueues = new Map<string, Promise<void>>()
 
@@ -94,14 +99,27 @@ export interface AppendQuoteResult {
 }
 
 /** Append a formatted quote as its own paragraph to one session's composer. */
-export async function appendQuoteToComposer(address: string, formattedBlock: string): Promise<AppendQuoteResult | null> {
+export async function appendQuoteToComposer(
+  address: string,
+  formattedBlock: string,
+  onBeforeWrite?: (before: string) => void
+): Promise<AppendQuoteResult | null> {
   const block = formattedBlock.trim()
   if (!block) return null
 
   const before = await readComposerDraft(address)
   if (before === null) return null
 
-  const after = await writeComposerDraft(address, composeDraftWithQuote(before, block))
+  // Whole-draft setDraft hydrates bare Desktop references and strips trailing
+  // punctuation from unfenced values; preserve user punctuation explicitly, and
+  // fail closed rather than corrupt existing user text that cannot round-trip.
+  const safeBefore = preserveBareRefPunctuation(before)
+  if (!safeBefore.lossless) return null
+
+  onBeforeWrite?.(before)
+
+  const safeBlock = preserveBareRefPunctuation(block).text
+  const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock))
   if (after === null) return null
 
   focusComposer(address)

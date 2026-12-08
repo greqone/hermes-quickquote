@@ -7,7 +7,13 @@ import {
   readComposerDraft,
   writeComposerDraft
 } from './composer-bridge'
-import { formatQuoteBlock, removeSpan, removeSpanWithEdit, shiftThroughEdit } from './format'
+import {
+  formatQuoteBlock,
+  preserveBareRefPunctuation,
+  removeSpan,
+  removeSpanWithEdit,
+  shiftThroughEdit
+} from './format'
 import { captureValidSelection, type CapturedSelection } from './selection'
 import {
   $activeSelection,
@@ -99,7 +105,11 @@ export async function quoteSelection(explicit?: CapturedSelection | null): Promi
     }
 
     const seq = currentEditSeq()
-    const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock)
+    const result = await appendQuoteToComposer(dest.composerAddress, formattedBlock, (before) => {
+      if (gen === getPluginGeneration()) {
+        syncTrackedQuotes(dest.stripKey, before, seq)
+      }
+    })
     if (!result || gen !== getPluginGeneration()) {
       return false
     }
@@ -114,7 +124,8 @@ export async function quoteSelection(explicit?: CapturedSelection | null): Promi
         before: result.before,
         after: result.after,
         span: result.span,
-        seq
+        seq,
+        beforeSynced: true
       })
     } else {
       syncTrackedQuotes(dest.stripKey, result.after, seq)
@@ -231,7 +242,10 @@ export async function removeTrackedQuote(
     if (!target) return true // Already gone from the draft; the strip just caught up.
 
     const { text, edit } = removeSpanWithEdit(draft, target.start, target.formattedBlock.length)
-    const after = await writeComposerDraft(address, text)
+    const safe = preserveBareRefPunctuation(text)
+    if (!safe.lossless) return false
+
+    const after = await writeComposerDraft(address, safe.text)
     if (after === null || gen !== getPluginGeneration()) return false
 
     // The plugin made this edit, so the other quotes are shifted through it
@@ -283,7 +297,10 @@ export async function clearTrackedQuotes(
       next = removeSpan(next, item.start, item.formattedBlock.length)
     }
 
-    const after = await writeComposerDraft(address, next)
+    const safe = preserveBareRefPunctuation(next)
+    if (!safe.lossless) return false
+
+    const after = await writeComposerDraft(address, safe.text)
     if (after === null || gen !== getPluginGeneration()) return false
 
     clearSessionQuotes(key)

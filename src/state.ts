@@ -1,5 +1,13 @@
 import { atom, host, type PluginStorage } from '@hermes/plugin-sdk'
 
+import {
+  captureDomAnchor,
+  type CharRange,
+  type DomSpanAnchor,
+  locateAnchorInSegments,
+  resolveDomAnchor,
+  walkEditorSegments
+} from './editor-dom'
 import { createQuotePreview, DEFAULT_MAX_QUOTE_CHARS, type QuoteStyle, reconcileSpans, type TrackedSpan } from './format'
 import type { CapturedSelection, QuoteSourceScope } from './selection'
 
@@ -34,6 +42,8 @@ export interface RegisteredComposerSurface {
   readonly getSurfaceId: () => string | null
   /** Live composer target (`main`, `tile:<id>`), docked or floating. */
   readonly getComposerTarget: () => string | null
+  /** Live contentEditable belonging to this composer surface (null in DOM-less test harnesses). */
+  readonly getEditor?: () => HTMLElement | null
   readonly sessionId: string | null
   readonly storedSessionId: string | null
   /** Live visibility probe (keep-alive panes hide without unmounting). */
@@ -90,6 +100,78 @@ function surfaceIdOf(surface: RegisteredComposerSurface): string | null {
     return surface.getSurfaceId()
   } catch {
     return null
+  }
+}
+
+function surfaceEditorOf(surface: RegisteredComposerSurface): HTMLElement | null {
+  try {
+    return surface.getEditor?.() ?? null
+  } catch {
+    return null
+  }
+}
+
+/** Unique live contentEditable answering for a strip key, or null if absent/ambiguous. */
+function findComposerEditorForKey(key: string): HTMLElement | null {
+  let found: RegisteredComposerSurface | null = null
+  for (const surface of mountedSurfaces.values()) {
+    if (sessionKeyForComposer(surface) !== key) continue
+    if (found) return null
+    found = surface
+  }
+  return found ? surfaceEditorOf(found) : null
+}
+
+/** Live DOM anchors keyed by `QuotedEntry.id` (side map so entries stay serializable). */
+const trackedAnchors = new Map<string, DomSpanAnchor>()
+
+function dropAnchors(entries: readonly QuotedEntry[] | undefined): void {
+  if (!entries) return
+  for (const entry of entries) {
+    trackedAnchors.delete(entry.id)
+  }
+}
+
+function captureAnchorsForKey(key: string, draft: string, entries: readonly QuotedEntry[]): void {
+  const editor = findComposerEditorForKey(key)
+  for (const entry of entries) {
+    const anchor = captureDomAnchor(editor, draft, entry.start, entry.formattedBlock)
+    if (anchor) trackedAnchors.set(entry.id, anchor)
+    else trackedAnchors.delete(entry.id)
+  }
+}
+
+/**
+ * Invalidate DOM anchors on `editor` before an imminent edit mutates the DOM.
+ * `'all'` covers opaque operations (undo/redo/drop/unmappable selections);
+ * explicit character ranges invalidate only spans they overlap (even when the
+ * replacement text turns out byte-identical).
+ */
+export function invalidateEditorAnchors(editor: HTMLElement, ranges: readonly CharRange[] | 'all'): void {
+  let hasOnEditor = false
+  for (const anchor of trackedAnchors.values()) {
+    if (anchor.editor === editor && !anchor.invalidated) {
+      hasOnEditor = true
+      break
+    }
+  }
+  if (!hasOnEditor) return
+
+  if (ranges === 'all') {
+    for (const anchor of trackedAnchors.values()) {
+      if (anchor.editor === editor) anchor.invalidated = true
+    }
+    return
+  }
+
+  if (ranges.length === 0) return
+  const segments = walkEditorSegments(editor)
+  for (const anchor of trackedAnchors.values()) {
+    if (anchor.editor !== editor || anchor.invalidated) continue
+    const span = locateAnchorInSegments(anchor, segments)
+    if (!span || ranges.some((r) => r.start < span.end && span.start < r.end)) {
+      anchor.invalidated = true
+    }
   }
 }
 
@@ -156,12 +238,19 @@ export function currentEditSeq(): number {
  *   Every replaced (non-identical) selection touches a changed character, so
  *   it lies within the diff hull ± that total.
  */
-function editsSince(key: string, sinceSeq: number): { replacedLength: number; opaque: boolean } {
+function editsSince(
+  key: string,
+  sinceSeq: number
+): { hasHints: boolean; hasOpaque: boolean; replacedLength: number } {
   // Only edits made in this session's composer can explain its draft change.
   const own = surfaceIdsForKey(key)
   const applicable = editHints.filter((h) => h.seq > sinceSeq && (h.surfaceId === null || own.has(h.surfaceId)))
-  const opaque = applicable.length === 0 || applicable.some((h) => h.opaque)
-  return { replacedLength: opaque ? 0 : applicable.reduce((sum, h) => sum + h.length, 0), opaque }
+  const hasOpaque = applicable.some((h) => h.opaque)
+  return {
+    hasHints: applicable.length > 0,
+    hasOpaque,
+    replacedLength: hasOpaque ? 0 : applicable.reduce((sum, h) => sum + h.length, 0)
+  }
 }
 
 /** Forget hints no tracked draft can still need. */
@@ -520,6 +609,13 @@ function keyOf(stripKeyOrSessionId: string | null): string {
 
 function setSessionEntries(key: string, list: readonly QuotedEntry[]): void {
   const currentMap = $quotesBySession.get()
+  const prevList = currentMap[key]
+  if (prevList && prevList.length > 0) {
+    const kept = new Set(list.map((e) => e.id))
+    for (const entry of prevList) {
+      if (!kept.has(entry.id)) trackedAnchors.delete(entry.id)
+    }
+  }
   const nextMap: Record<string, readonly QuotedEntry[]> = { ...currentMap }
   if (list.length === 0) {
     delete nextMap[key]
@@ -550,15 +646,48 @@ function followDraft(
     return list
   }
 
-  // A plugin write is a known edit; anything else is judged by the user edits
-  // recorded since the previous read (none → unobserved → opaque).
-  const edits = knownEdit || prev === draft ? null : editsSince(key, prevSeq)
-  const starts = reconcileSpans(
-    prev,
-    draft,
-    list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
-    { claimed, knownEdit, replacedLength: edits?.replacedLength ?? 0, opaque: edits?.opaque ?? false }
-  )
+  let starts: Array<number | null>
+  if (knownEdit) {
+    starts = reconcileSpans(
+      prev,
+      draft,
+      list.map((entry) => ({ start: entry.start, block: entry.formattedBlock })),
+      { claimed, knownEdit: true }
+    )
+  } else {
+    starts = new Array<number | null>(list.length).fill(null)
+    const expectedEditor = findComposerEditorForKey(key)
+    const unanchoredIndices: number[] = []
+
+    list.forEach((entry, i) => {
+      const anchor = trackedAnchors.get(entry.id)
+      if (anchor) {
+        starts[i] = resolveDomAnchor(anchor, draft, expectedEditor, entry.formattedBlock)
+      } else {
+        unanchoredIndices.push(i)
+      }
+    })
+
+    if (unanchoredIndices.length > 0) {
+      // Fallback when no live DOM editor was present at paint time: check edit
+      // provenance even when `prev === draft` (byte-identical paste-over).
+      const edits = editsSince(key, prevSeq)
+      const opaque = edits.hasOpaque || (prev !== draft && !edits.hasHints)
+      const fallbackStarts = reconcileSpans(
+        prev,
+        draft,
+        unanchoredIndices.map((idx) => {
+          const entry = list[idx]!
+          return { start: entry.start, block: entry.formattedBlock }
+        }),
+        { replacedLength: edits.replacedLength, opaque }
+      )
+      unanchoredIndices.forEach((idx, j) => {
+        starts[idx] = fallbackStarts[j] ?? null
+      })
+    }
+  }
+
   const next: QuotedEntry[] = []
   list.forEach((entry, i) => {
     const start = starts[i]
@@ -588,13 +717,17 @@ export function recordQuoteForSession(
     span: TrackedSpan
     /** `currentEditSeq()` captured before `before` was read. */
     seq: number
+    /** True when the caller already synced `before` prior to repainting the editor. */
+    beforeSynced?: boolean
   }
 ): QuotedEntry {
   const key = keyOf(stripKeyOrSessionId)
   // Edits made since the last sync, then the append itself — a known edit at
   // the end (plus any chip hydration), whose new span is reserved so no older
   // entry can be re-anchored onto it.
-  followDraft(key, payload.before, payload.seq)
+  if (!payload.beforeSynced) {
+    followDraft(key, payload.before, payload.seq)
+  }
   const existing = followDraft(key, payload.after, payload.seq, { claimed: [payload.span], knownEdit: true })
 
   const preview = createQuotePreview(payload.rawText)
@@ -611,10 +744,15 @@ export function recordQuoteForSession(
     start: payload.span.start
   }
 
+  const combined = [...existing, entry]
+  const evicted = combined.length > MAX_QUOTES_PER_SESSION ? combined.slice(0, combined.length - MAX_QUOTES_PER_SESSION) : []
+  const finalList = combined.slice(-MAX_QUOTES_PER_SESSION)
+  dropAnchors(evicted)
+
   const currentMap = $quotesBySession.get()
   const nextMap: Record<string, readonly QuotedEntry[]> = {
     ...currentMap,
-    [key]: [...existing, entry].slice(-MAX_QUOTES_PER_SESSION)
+    [key]: finalList
   }
   setTrackedDraft(key, payload.after, payload.seq)
 
@@ -623,12 +761,14 @@ export function recordQuoteForSession(
   if (keys.length > MAX_TRACKED_SESSIONS) {
     const oldestKey = keys.find((k) => k !== key)
     if (oldestKey) {
+      dropAnchors(nextMap[oldestKey])
       delete nextMap[oldestKey]
       forgetTrackedDraft(oldestKey)
     }
   }
 
   $quotesBySession.set(nextMap)
+  captureAnchorsForKey(key, payload.after, finalList)
   return entry
 }
 
@@ -685,7 +825,8 @@ export function commitTrackedDraft(
   setSessionEntries(key, survivors)
   if (survivors.length === 0) return
   setTrackedDraft(key, edited, seq)
-  followDraft(key, painted, seq, { knownEdit: true })
+  const finalList = followDraft(key, painted, seq, { knownEdit: true })
+  captureAnchorsForKey(key, painted, finalList)
 }
 
 export function resetAllState(): void {
@@ -693,6 +834,7 @@ export function resetAllState(): void {
   boundStorage = null
   lastCapturedSnapshot = null
   mountedSurfaces.clear()
+  trackedAnchors.clear()
   trackedDrafts.clear()
   trackedSeqs.clear()
   editHints = []

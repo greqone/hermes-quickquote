@@ -7,6 +7,7 @@ import {
   formatQuoteBlock,
   locateAppendedBlock,
   normalizeQuotedText,
+  preserveBareRefPunctuation,
   reconcileSpans,
   removeSpan,
   removeSpanWithEdit,
@@ -230,6 +231,60 @@ describe('position tracking — replacements (wave 3)', () => {
       0
     ])
   })
+  it('drops spans on a byte-identical draft when an opaque or selection-replacing edit was recorded', () => {
+    const draft = '> Use stable API.\n\nFollow up'
+    const spans = [{ start: 0, block: '> Use stable API.' }]
+    expect(reconcileSpans(draft, draft, spans, { opaque: true })).toEqual([null])
+    expect(reconcileSpans(draft, draft, spans, { replacedLength: 17 })).toEqual([null])
+    expect(reconcileSpans(draft, draft, spans)).toEqual([0])
+    expect(reconcileSpans(draft, draft, spans, { knownEdit: true, opaque: true })).toEqual([0])
+  })
+})
+
+describe('preserveBareRefPunctuation', () => {
+  it('fences bare Desktop references that end in sentence punctuation so setDraft keeps the punctuation', () => {
+    expect(preserveBareRefPunctuation('Check @file:report.md.')).toEqual({
+      text: 'Check @file:`report.md`.',
+      lossless: true
+    })
+    expect(preserveBareRefPunctuation('See @url:https://a.com/x, and @file:b.ts?!')).toEqual({
+      text: 'See @url:`https://a.com/x`, and @file:`b.ts`?!',
+      lossless: true
+    })
+  })
+
+  it('leaves already-fenced refs, non-punctuated bare refs, and non-Desktop @tokens untouched', () => {
+    expect(preserveBareRefPunctuation('Check @file:`report.md.` and @file:"a.md". and @user:alice.')).toEqual({
+      text: 'Check @file:`report.md.` and @file:"a.md". and @user:alice.',
+      lossless: true
+    })
+    expect(preserveBareRefPunctuation('Check @file:report.md')).toEqual({
+      text: 'Check @file:report.md',
+      lossless: true
+    })
+  })
+
+  it('picks an alternate fence delimiter when the stem contains backticks or double quotes', () => {
+    expect(preserveBareRefPunctuation('Check @file:a`b.')).toEqual({
+      text: 'Check @file:"a`b".',
+      lossless: true
+    })
+    expect(preserveBareRefPunctuation('Check @file:a`"b.')).toEqual({
+      text: "Check @file:'a`\"b'.",
+      lossless: true
+    })
+  })
+
+  it('reports lossless=false when a punctuated bare reference cannot be fenced safely', () => {
+    expect(preserveBareRefPunctuation('Check @file:.')).toEqual({
+      text: 'Check @file:.',
+      lossless: false
+    })
+    expect(preserveBareRefPunctuation('Check @file:a`b"c\'.')).toEqual({
+      text: 'Check @file:a`b"c\'.',
+      lossless: false
+    })
+  })
 })
 
 describe('removeSpan', () => {
@@ -271,6 +326,14 @@ describe('locateAppendedBlock', () => {
     expect(locateAppendedBlock(painted, '> Review @file:report.md.')).toEqual({
       start: 0,
       block: '> Review @file:`report.md`'
+    })
+  })
+
+  it('locates a block mixing bare refs and punctuated refs after Desktop hydration', () => {
+    const painted = '> See @file:`other.ts` and @file:`report.md`.\n\n'
+    expect(locateAppendedBlock(painted, '> See @file:other.ts and @file:report.md.')).toEqual({
+      start: 0,
+      block: '> See @file:`other.ts` and @file:`report.md`.'
     })
   })
 

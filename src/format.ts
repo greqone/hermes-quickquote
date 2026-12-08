@@ -339,7 +339,10 @@ export function reconcileSpans(
     starts.map((start, i) => (start !== null && isLineBoundedAt(next, start, spans[i]!.block) ? start : null))
 
   const primary = diffDrafts(prev, next)
-  if (!primary) return validate(spans.map((span) => span.start))
+  if (!primary) {
+    if (!knownEdit && (opaque || replacedLength > 0)) return spans.map(() => null)
+    return validate(spans.map((span) => span.start))
+  }
   if (!knownEdit && opaque) return spans.map(() => null)
 
   if (knownEdit) {
@@ -404,8 +407,51 @@ export function removeSpan(draft: string, start: number, length: number): string
   return removeSpanWithEdit(draft, start, length).text
 }
 
-/** Desktop's composer reference token: `@kind:value`, value bare or fenced. */
-const REFERENCE_TOKEN = /@([a-z]+):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
+/** Desktop's composer reference token (reference-kinds.ts `REFERENCE_PATTERN`). */
+const DESKTOP_REFERENCE_TOKEN =
+  /@(file|folder|url|image|tool|line|terminal|session):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
+
+function isFencedRefValue(raw: string): boolean {
+  if (raw.length < 2) return false
+  const head = raw[0]
+  return (head === '`' || head === '"' || head === "'") && raw[raw.length - 1] === head
+}
+
+function fenceRefStem(stem: string): string | null {
+  if (stem.length === 0) return null
+  if (!stem.includes('`')) return `\`${stem}\``
+  if (!stem.includes('"')) return `"${stem}"`
+  if (!stem.includes("'")) return `'${stem}'`
+  return null
+}
+
+/**
+ * Preserve trailing sentence punctuation on bare Desktop references before
+ * calling whole-draft `setDraft`. Desktop's `renderComposerContents` hydrates
+ * bare `@kind:value.` tokens through `unwrapReferenceValue`, which strips
+ * trailing `[,.;!?]+` from unfenced values. Fencing the stem keeps the
+ * punctuation outside the chip (`@file:`report.md`.`) so it survives intact.
+ * Returns `lossless: false` when a bare reference has trailing punctuation
+ * whose stem cannot be fenced (e.g. `@file:.` or a stem containing all three
+ * quote delimiters) — callers refuse destructive rewrites rather than drop user text.
+ */
+export function preserveBareRefPunctuation(text: string): { text: string; lossless: boolean } {
+  let lossless = true
+  const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind: string, raw: string) => {
+    if (isFencedRefValue(raw)) return match
+    const trailing = raw.match(/^(.*?)([,.;!?]+)$/)
+    if (!trailing) return match
+    const stem = trailing[1]!
+    const punct = trailing[2]!
+    const fenced = fenceRefStem(stem)
+    if (!fenced) {
+      lossless = false
+      return match
+    }
+    return `@${kind}:${fenced}${punct}`
+  })
+  return { text: next, lossless }
+}
 
 /**
  * A reference's canonical form, as Desktop hydrates it into a chip: fences
@@ -414,10 +460,8 @@ const REFERENCE_TOKEN = /@([a-z]+):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
  * `unwrapReferenceValue`).
  */
 function canonicalReferences(text: string): string {
-  return text.replace(REFERENCE_TOKEN, (_match, kind: string, raw: string) => {
-    const head = raw[0]
-    const fenced = raw.length >= 2 && (head === '`' || head === '"' || head === "'") && raw[raw.length - 1] === head
-    return `@${kind}:${fenced ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')}`
+  return text.replace(DESKTOP_REFERENCE_TOKEN, (_match, kind: string, raw: string) => {
+    return `@${kind}:${isFencedRefValue(raw) ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')}`
   })
 }
 
@@ -425,8 +469,8 @@ function canonicalReferences(text: string): string {
  * Find the quote the plugin just appended in the host's post-paint readback:
  * the last `n` lines (n = the block's line count), accepted when they equal the
  * block or differ only by how Desktop hydrates references into chips (fences,
- * shed sentence punctuation). The painted text is what gets tracked. Null when
- * the readback does not end with that quote (then it is not tracked).
+ * preserved or shed sentence punctuation). The painted text is what gets tracked.
+ * Null when the readback does not end with that quote (then it is not tracked).
  */
 export function locateAppendedBlock(readback: string, block: string): TrackedSpan | null {
   const trimmed = readback.replace(/\s+$/, '')
@@ -434,7 +478,16 @@ export function locateAppendedBlock(readback: string, block: string): TrackedSpa
   const lines = trimmed.split('\n')
   if (lines.length < lineCount) return null
   const candidate = lines.slice(-lineCount).join('\n')
-  if (candidate !== block && canonicalReferences(candidate) !== canonicalReferences(block)) return null
+  const preserved = preserveBareRefPunctuation(block).text
+  const canonCandidate = canonicalReferences(candidate)
+  if (
+    candidate !== block &&
+    candidate !== preserved &&
+    canonCandidate !== canonicalReferences(block) &&
+    canonCandidate !== canonicalReferences(preserved)
+  ) {
+    return null
+  }
   return { start: trimmed.length - candidate.length, block: candidate }
 }
 

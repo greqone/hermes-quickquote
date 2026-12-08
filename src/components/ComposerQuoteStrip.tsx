@@ -2,6 +2,7 @@ import { Button, cn, icons, Tip, useComposerSession, useValue } from '@hermes/pl
 import { useEffect, useId, useLayoutEffect, useRef } from 'react'
 
 import { clearTrackedQuotes, removeTrackedQuote, syncSessionQuotesWithDraft } from '../actions'
+import { findComposerEditor } from '../editor-dom'
 import { useQuickQuoteI18n } from '../i18n'
 import {
   $popoverHostToken,
@@ -111,6 +112,7 @@ export function ComposerQuoteSurface() {
       // (Desktop floating-surface.tsx), so cache nothing.
       getSurfaceId: () => composerSurfaceIdOf(markerRef.current),
       getComposerTarget: () => composerTargetOf(markerRef.current),
+      getEditor: () => findComposerEditor(markerRef.current),
       sessionId: session.sessionId,
       storedSessionId: session.storedSessionId,
       isVisible: () => isMarkerVisible(markerRef.current)
