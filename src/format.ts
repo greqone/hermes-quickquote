@@ -411,10 +411,29 @@ export function removeSpan(draft: string, start: number, length: number): string
 const DESKTOP_REFERENCE_TOKEN =
   /@(file|folder|url|image|tool|line|terminal|session):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
 
+/** Desktop's terminal-selection directive pattern (store/composer.ts `TERMINAL_REF_RE`). */
+const DESKTOP_TERMINAL_REF_TOKEN = /@terminal:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g
+
 function isFencedRefValue(raw: string): boolean {
   if (raw.length < 2) return false
   const head = raw[0]
   return (head === '`' || head === '"' || head === "'") && raw[raw.length - 1] === head
+}
+
+/**
+ * True when `text` contains a `@terminal:` token that Desktop's
+ * `freezeComposerTransportPayload` (store/composer.ts) would resolve as a live
+ * terminal selection — blocking send/queue/steer on a missing label or
+ * replacing the quoted token with unrelated terminal output on a collision.
+ */
+export function hasTerminalSelectionDirective(text: string): boolean {
+  DESKTOP_TERMINAL_REF_TOKEN.lastIndex = 0
+  for (const match of text.matchAll(DESKTOP_TERMINAL_REF_TOKEN)) {
+    const raw = match[1] ?? ''
+    const value = (isFencedRefValue(raw) ? raw.slice(1, -1) : raw).replace(/[,.;!?]+$/, '').trim()
+    if (value.length > 0) return true
+  }
+  return false
 }
 
 function fenceRefStem(stem: string): string | null {
@@ -478,8 +497,10 @@ export function predictDesktopHydration(text: string): { text: string; edits: re
   const edits: DraftEdit[] = []
   const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind: string, raw: string, offset: number) => {
     const value = isFencedRefValue(raw) ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')
-    const fenced = fenceRefStem(value)
-    const replacement = `@${kind}:${fenced ?? `\`${value}\``}`
+    // Mirrors Desktop `quoteRefValue` -> `formatRefValue`: empty falls back to ``,
+    // and a value containing all three delimiters (`, ", ') stays bare.
+    const quoted = value.length === 0 ? '``' : (fenceRefStem(value) ?? value)
+    const replacement = `@${kind}:${quoted}`
     if (replacement === match) return match
     edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length })
     return replacement
@@ -531,7 +552,7 @@ export function mapSpansThroughKnownRewrite(
   const hyd = predictDesktopHydration(pre.text)
 
   if (prefixOnly) {
-    const prefix = hyd.text.replace(/\n+$/, '')
+    const prefix = hyd.text.trim().length === 0 ? '' : hyd.text.replace(/[ \t]+$/g, '').replace(/\n+$/, '')
     if (!after.startsWith(prefix)) return null
     if (prefix.length > 0 && after.length > prefix.length && after[prefix.length] !== '\n') {
       return null

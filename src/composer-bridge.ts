@@ -2,6 +2,7 @@ import { host } from '@hermes/plugin-sdk'
 
 import {
   composeDraftWithQuote,
+  hasTerminalSelectionDirective,
   locateAppendedBlock,
   preserveBareRefPunctuation,
   type TrackedSpan
@@ -119,6 +120,13 @@ export async function appendQuoteToComposer(
 
   const safeBlock = preserveBareRefPunctuation(block)
   if (!safeBlock.lossless) return null
+
+  // Desktop's `freezeComposerTransportPayload` scans the entire draft (including
+  // blockquotes) for `@terminal:` directives. Introducing one from a literal
+  // excerpt would either block send/queue/steer (missing label) or splice in
+  // unrelated terminal output (colliding label). Existing `@terminal:` chips in
+  // `before` stay untouched.
+  if (hasTerminalSelectionDirective(block) || hasTerminalSelectionDirective(safeBlock.text)) return null
 
   onBeforeWrite?.(before)
 

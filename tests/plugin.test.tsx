@@ -795,7 +795,13 @@ describe('hermes-quickquote plugin end-to-end', () => {
       const head = raw[0]
       const fenced = raw.length >= 2 && (head === '`' || head === '"' || head === "'") && raw[raw.length - 1] === head
       const id = fenced ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, '')
-      const fence = !id.includes('`') ? `\`${id}\`` : !id.includes('"') ? `"${id}"` : `'${id}'`
+      const fence = !id.includes('`')
+        ? `\`${id}\``
+        : !id.includes('"')
+          ? `"${id}"`
+          : !id.includes("'")
+            ? `'${id}'`
+            : id
       const span = document.createElement('span')
       span.contentEditable = 'false'
       span.dataset.refText = `@${kind}:${fence}`
@@ -857,6 +863,7 @@ describe('hermes-quickquote plugin end-to-end', () => {
             <p id="w4-reply-2">Second excerpt.</p>
             <p id="w5-parent-dir">Use @folder:..</p>
             <p id="w5-unfenceable">Check @file:.</p>
+            <p id="w6-terminal-ref">Example: @terminal:demo:10-12.</p>
           </div>
           <form>
             <MockComposerSessionProvider value={{ sessionId: 'sess-w4', storedSessionId: 'sess-w4' }}>
@@ -1149,6 +1156,52 @@ describe('hermes-quickquote plugin end-to-end', () => {
           '@file:`one.md`.\n\n> Use stable API.\n\n@file:`two.md`.\n\n> Second excerpt.\n\n'
         )
         expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+
+        // W6-02 variants: trailing spaces after final ref AND unpunctuated all-3-delimiter ref stay exact.
+        for (const tailRef of ['@file:two.md.  ', '@file:a`b"c\'']) {
+          paintEditor(editor, '')
+          await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+          await click(screen.getByRole('button', { name: 'Quote selected text' }))
+          fireEvent(editor, new Event('beforeinput', { bubbles: true, cancelable: true }))
+          editor.insertBefore(document.createElement('br'), editor.firstChild)
+          editor.insertBefore(document.createElement('br'), editor.firstChild)
+          editor.insertBefore(document.createTextNode('@file:one.md.'), editor.firstChild)
+          fireEvent.input(editor)
+          typeTail(editor, '> Use stable API.')
+          editor.append(document.createElement('br'), document.createElement('br'))
+          typeTail(editor, tailRef)
+          await flushAsync(300)
+
+          await selectAndSettle(document.getElementById('w4-reply-2')!.firstChild!, 0, 15)
+          await click(screen.getByRole('button', { name: 'Quote selected text' }))
+          expect($quotesBySession.get()['sess-w4']).toHaveLength(2)
+        }
+      } finally {
+        restore()
+      }
+    })
+
+    it('refuses to introduce @terminal: directives from a quoted excerpt while preserving existing @terminal: chips in the draft (W6-01)', async () => {
+      const h = createHarness()
+      disposePlugin = h.dispose
+      const { editor, restore } = mountDesktopComposer(h)
+      try {
+        // 1. Missing or colliding @terminal: label in the selected excerpt fails closed without touching the draft.
+        paintEditor(editor, 'Please explain')
+        await selectAndSettle(document.getElementById('w6-terminal-ref')!.firstChild!, 0, 30)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect(readEditor(editor)).toBe('Please explain')
+        expect($quotesBySession.get()['sess-w4']).toBeUndefined()
+
+        // 2. Existing @terminal: chip in the user's draft is preserved untouched when quoting a normal excerpt.
+        paintEditor(editor, 'Check @terminal:`live:1-2`')
+        await selectAndSettle(document.getElementById('w4-reply')!.firstChild!, 0, 15)
+        await click(screen.getByRole('button', { name: 'Quote selected text' }))
+        expect(readEditor(editor)).toBe('Check @terminal:`live:1-2`\n\n> Use stable API.\n\n')
+        expect($quotesBySession.get()['sess-w4']).toHaveLength(1)
+
+        await click(screen.getByRole('button', { name: 'Remove quote: Use stable API.' }))
+        expect(readEditor(editor)).toBe('Check @terminal:`live:1-2`')
       } finally {
         restore()
       }

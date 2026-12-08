@@ -252,10 +252,20 @@ function removeSpan(draft, start, length) {
   return removeSpanWithEdit(draft, start, length).text;
 }
 var DESKTOP_REFERENCE_TOKEN = /@(file|folder|url|image|tool|line|terminal|session):(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g;
+var DESKTOP_TERMINAL_REF_TOKEN = /@terminal:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)/g;
 function isFencedRefValue(raw) {
   if (raw.length < 2) return false;
   const head = raw[0];
   return (head === "`" || head === '"' || head === "'") && raw[raw.length - 1] === head;
+}
+function hasTerminalSelectionDirective(text) {
+  DESKTOP_TERMINAL_REF_TOKEN.lastIndex = 0;
+  for (const match of text.matchAll(DESKTOP_TERMINAL_REF_TOKEN)) {
+    const raw = match[1] ?? "";
+    const value = (isFencedRefValue(raw) ? raw.slice(1, -1) : raw).replace(/[,.;!?]+$/, "").trim();
+    if (value.length > 0) return true;
+  }
+  return false;
 }
 function fenceRefStem(stem) {
   if (stem.length === 0) return null;
@@ -293,8 +303,8 @@ function predictDesktopHydration(text) {
   const edits = [];
   const next = text.replace(DESKTOP_REFERENCE_TOKEN, (match, kind, raw, offset) => {
     const value = isFencedRefValue(raw) ? raw.slice(1, -1) : raw.replace(/[,.;!?]+$/, "");
-    const fenced = fenceRefStem(value);
-    const replacement = `@${kind}:${fenced ?? `\`${value}\``}`;
+    const quoted = value.length === 0 ? "``" : fenceRefStem(value) ?? value;
+    const replacement = `@${kind}:${quoted}`;
     if (replacement === match) return match;
     edits.push({ start: offset, oldEnd: offset + match.length, newEnd: offset + replacement.length });
     return replacement;
@@ -323,7 +333,7 @@ function mapSpansThroughKnownRewrite(before, after, spans, options = {}) {
   const pre = preserveBareRefPunctuation(before);
   const hyd = predictDesktopHydration(pre.text);
   if (prefixOnly) {
-    const prefix = hyd.text.replace(/\n+$/, "");
+    const prefix = hyd.text.trim().length === 0 ? "" : hyd.text.replace(/[ \t]+$/g, "").replace(/\n+$/, "");
     if (!after.startsWith(prefix)) return null;
     if (prefix.length > 0 && after.length > prefix.length && after[prefix.length] !== "\n") {
       return null;
@@ -436,6 +446,7 @@ async function appendQuoteToComposer(address, formattedBlock, onBeforeWrite) {
   if (!safeBefore.lossless) return null;
   const safeBlock = preserveBareRefPunctuation(block);
   if (!safeBlock.lossless) return null;
+  if (hasTerminalSelectionDirective(block) || hasTerminalSelectionDirective(safeBlock.text)) return null;
   onBeforeWrite?.(before);
   const after = await writeComposerDraft(address, composeDraftWithQuote(safeBefore.text, safeBlock.text));
   if (after === null) return null;

@@ -5,6 +5,7 @@ import {
   createQuotePreview,
   diffDrafts,
   formatQuoteBlock,
+  hasTerminalSelectionDirective,
   locateAppendedBlock,
   mapSpansThroughKnownRewrite,
   normalizeQuotedText,
@@ -317,6 +318,35 @@ describe('preserveBareRefPunctuation', () => {
         ]
       )
     ).toEqual([12])
+
+    // W6-02: trailing spaces before append + all-3-delimiter bare ref fallback stay exact.
+    const withSpaces = '@file:one.md.\n\n> Use stable API.\n\n> Use stable API.\n\n@file:two.md.  '
+    expect(
+      mapSpansThroughKnownRewrite(
+        withSpaces,
+        after,
+        [{ start: withSpaces.indexOf('> Use stable API.'), block: '> Use stable API.' }],
+        { claimed: [{ start: quote2Start, block: '> Second excerpt.' }], prefixOnly: true }
+      )
+    ).toEqual([after.indexOf('> Use stable API.')])
+
+    const all3 = '@file:one.md.\n\n> Use stable API.\n\n> Use stable API.\n\n@file:a`b"c\''
+    const all3After = '@file:`one.md`.\n\n> Use stable API.\n\n> Use stable API.\n\n@file:a`b"c\'\n\n> Second excerpt.\n\n'
+    expect(predictDesktopHydration('@file:a`b"c\'')).toEqual({ text: '@file:a`b"c\'', edits: [] })
+    expect(
+      mapSpansThroughKnownRewrite(
+        all3,
+        all3After,
+        [{ start: all3.indexOf('> Use stable API.'), block: '> Use stable API.' }],
+        { claimed: [{ start: all3After.indexOf('> Second excerpt.'), block: '> Second excerpt.' }], prefixOnly: true }
+      )
+    ).toEqual([all3After.indexOf('> Use stable API.')])
+  })
+
+  it('detects @terminal: directives that Desktop transport freezer would resolve (W6-01)', () => {
+    expect(hasTerminalSelectionDirective('Example: @terminal:demo:10-12.')).toBe(true)
+    expect(hasTerminalSelectionDirective('Example: @terminal:`live:1-2`')).toBe(true)
+    expect(hasTerminalSelectionDirective('Plain @file:report.md and @terminal:.')).toBe(false)
   })
 })
 
