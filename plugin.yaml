@@ -1,0 +1,14 @@
+name: hermes-quickquote
+label: Quick Quote
+version: 1.0.0
+license: MIT
+author: greqone
+homepage: https://github.com/greqone/hermes-quickquote
+requires_hermes: ">=0.23.0"
+description: >
+  ChatGPT-style inline quoting for Hermes Desktop. Select any text in an
+  assistant reply to reveal a floating Quote popover that inserts the
+  formatted excerpt into that session's composer, paired with a compact
+  per-session quote strip above the input. Desktop-only (desktop/plugin.js);
+  no agent tools, hooks, or env vars.
+tags: [desktop, chat, composer, workflow, quoting]
