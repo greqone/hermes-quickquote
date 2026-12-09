@@ -2,81 +2,20 @@
 // inside real Hermes Desktop components + real compiled dist CSS.
 // Launches its OWN headless browser — never attaches to an operator CDP endpoint.
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
-import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
 
-const DESK =
-  process.env.HERMES_DESKTOP_DIR ||
-  path.join(process.env.LOCALAPPDATA || '', 'hermes', 'hermes-agent', 'apps', 'desktop')
-// Playwright comes from the Hermes Desktop toolchain (no extra devDependency in this repo).
-function resolvePlaywright() {
-  const roots = [DESK, path.resolve(DESK, '..', '..')]
-  for (const root of roots) {
-    for (const id of ['playwright', '@playwright/test']) {
-      try {
-        return createRequire(path.join(root, 'package.json')).resolve(id)
-      } catch {
-        // try the next candidate
-      }
-    }
-  }
-  throw new Error(`playwright not resolvable from ${roots.join(' or ')} — set HERMES_DESKTOP_DIR`)
-}
-const pw = await import(pathToFileURL(resolvePlaywright()).href)
-const chromium = pw.chromium ?? pw.default?.chromium
-const BUNDLE_DIR = process.env.QQ_VISUAL_OUT || path.join(os.tmpdir(), 'hermes-quickquote-visual')
+import { BUNDLE_DIR, launchBrowser, openHarness } from './harness.mjs'
+
 const OUT = path.join(BUNDLE_DIR, 'shots')
 fs.mkdirSync(OUT, { recursive: true })
 const stamp = Date.now()
 
-// Portal (default skin) seeds — copied from apps/desktop/src/themes/portal.ts, applied the
-// same way core applyTheme() does (root inline --theme-* seeds + --dt-* palette tokens).
-const PORTAL = {
-  dark: {
-    '--theme-foreground': '#f2f2f2', '--theme-primary': '#8585ff', '--theme-secondary': '#202024',
-    '--theme-accent-soft': '#242429', '--theme-midground': '#8585ff', '--theme-warm': '#8585ff',
-    '--theme-background-seed': '#07071a', '--theme-sidebar-seed': '#0a0a1a', '--theme-card-seed': '#131325',
-    '--theme-elevated-seed': '#0d0d1e', '--theme-bubble-seed': '#131325',
-    '--dt-border': '#29292f', '--dt-input': '#383840', '--dt-ring': '#8585ff', '--dt-muted': '#1c1c20',
-    '--dt-composer-ring': '#8585ff', '--dt-primary-foreground': '#0e0e10', '--dt-accent-foreground': '#f2f2f2',
-    '--dt-secondary-foreground': '#f2f2f2'
-  },
-  light: {
-    '--theme-foreground': '#171719', '--theme-primary': '#0000f2', '--theme-secondary': '#e5e5e5',
-    '--theme-accent-soft': '#e8e8e8', '--theme-midground': '#0000f2', '--theme-warm': '#0000f2',
-    '--theme-background-seed': '#f2f2f2', '--theme-sidebar-seed': '#eeeeee', '--theme-card-seed': '#fafafa',
-    '--theme-elevated-seed': '#fafafa', '--theme-bubble-seed': '#e5e5e5',
-    '--dt-border': '#d8d8d8', '--dt-input': '#c5c5c5', '--dt-ring': '#0000f2', '--dt-muted': '#e8e8e8',
-    '--dt-composer-ring': '#0000f2', '--dt-primary-foreground': '#f2f2f2', '--dt-accent-foreground': '#171719',
-    '--dt-secondary-foreground': '#303037'
-  }
-}
-
 const results = []
 const errors = []
-const browser = await chromium.launch({ headless: true, args: ['--allow-file-access-from-files', '--force-device-scale-factor=2'] })
+const browser = await launchBrowser()
 
 for (const mode of ['dark', 'light']) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 760 }, deviceScaleFactor: 2 })
-  const page = await ctx.newPage()
-  page.on('pageerror', (e) => errors.push(`[${mode}] pageerror: ${e.message}`))
-  page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(`[${mode}] console: ${m.text().slice(0, 300)}`)
-  })
-  await page.goto(pathToFileURL(path.join(BUNDLE_DIR, 'index.html')).href)
-  await page.evaluate(
-    ({ mode, vars }) => {
-      const r = document.documentElement
-      r.classList.toggle('dark', mode === 'dark')
-      r.dataset.hermesMode = mode
-      r.style.setProperty('color-scheme', mode)
-      for (const [k, v] of Object.entries(vars)) r.style.setProperty(k, v)
-    },
-    { mode, vars: PORTAL[mode] }
-  )
-  await page.waitForSelector('#p2', { timeout: 15000 })
+  const { ctx, page } = await openHarness(browser, mode, errors)
 
   // 1) Select a phrase in the assistant reply with a REAL mouse drag.
   const p2 = await page.$('#p2')

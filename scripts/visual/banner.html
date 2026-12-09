@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  /* Fonts are the ones Hermes Desktop ships (Oswald, Mona Sans; both SIL OFL), inlined by gallery.mjs. */
+  @font-face { font-family: 'QQDisplay'; src: url(__FONT_DISPLAY__) format('truetype'); font-weight: 200 700; }
+  @font-face { font-family: 'QQBody'; src: url(__FONT_BODY__) format('truetype'); font-weight: 200 900; font-stretch: 75% 125%; }
+  html, body { margin: 0; width: 1200px; height: 600px; overflow: hidden; background: #07071a; }
+  .stage {
+    position: relative; width: 1200px; height: 600px; overflow: hidden;
+    background:
+      radial-gradient(760px 480px at 80% 46%, rgba(133, 133, 255, 0.24), transparent 62%),
+      radial-gradient(520px 380px at 4% 104%, rgba(133, 133, 255, 0.12), transparent 70%),
+      #07071a;
+  }
+  .grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+    background-size: 40px 40px;
+    -webkit-mask-image: radial-gradient(ellipse 70% 80% at 72% 48%, #000 25%, transparent 78%);
+  }
+  .copy {
+    position: absolute; left: 76px; top: 0; bottom: 0; width: 420px;
+    display: flex; flex-direction: column; justify-content: center;
+  }
+  .eyebrow { font: 600 14px/1 'QQBody'; letter-spacing: 0.3em; text-transform: uppercase; color: #a3a3ff; }
+  h1 {
+    margin: 22px 0 0; font: 700 118px/0.88 'QQDisplay'; letter-spacing: -0.005em;
+    text-transform: uppercase; color: #f4f4f8;
+  }
+  h1 em { font-style: normal; color: #8f8fff; }
+  .tag { margin: 28px 0 0; font: 400 23px/1.38 'QQBody'; color: #c8c8d8; max-width: 380px; }
+  .keys { margin-top: 30px; display: flex; gap: 10px; align-items: center; font: 500 15px/1 'QQBody'; color: #8d8da6; }
+  kbd {
+    font: 600 15px/1 'QQBody'; color: #f2f2f2; background: #16162a;
+    border: 1px solid #34345c; border-bottom-width: 3px; border-radius: 8px; padding: 7px 11px;
+  }
+  .shot { position: absolute; width: 580px; }
+  .card {
+    border-radius: 16px; overflow: hidden;
+    border: 1px solid rgba(143, 143, 255, 0.34);
+    box-shadow: 0 34px 70px rgba(0, 0, 0, 0.6), 0 0 70px rgba(133, 133, 255, 0.16);
+  }
+  .card img { display: block; width: 100%; }
+  .a { right: 52px; top: 40px; }
+  .b { left: 486px; bottom: 40px; }
+  .label {
+    position: absolute; top: -14px; z-index: 2;
+    font: 600 12px/1 'QQBody'; letter-spacing: 0.22em; text-transform: uppercase;
+    color: #a3a3ff; background: #0b0b22; border: 1px solid rgba(143, 143, 255, 0.4);
+    border-radius: 999px; padding: 7px 12px;
+  }
+  .a .label { right: 24px; }
+  .b .label { left: 24px; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="grid"></div>
+    <div class="copy">
+      <div class="eyebrow">Hermes Desktop plugin</div>
+      <h1>Quick<br><em>Quote</em></h1>
+      <p class="tag">Select any part of a reply and quote it straight into your next message.</p>
+      <div class="keys"><kbd>Alt</kbd><kbd>Q</kbd><span>or one click</span></div>
+    </div>
+    <div class="shot a"><div class="label">1 &middot; Select</div><div class="card"><img src="__POPOVER__" alt=""></div></div>
+    <div class="shot b"><div class="label">2 &middot; Ask</div><div class="card"><img src="__COMPOSER__" alt=""></div></div>
+  </div>
+</body>
+</html>

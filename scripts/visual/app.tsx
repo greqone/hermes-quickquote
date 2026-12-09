@@ -104,6 +104,22 @@ function Thread() {
     <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-5 px-4 pt-10 pb-6">
       <div className="self-end" data-role="user" data-slot="aui_user-message-root">
         <div className="rounded-2xl bg-(--ui-bg-quaternary) px-3.5 py-2 text-sm text-foreground">
+          The nightly sync started timing out after we added retries.
+        </div>
+      </div>
+      <div className="flex w-full min-w-0 flex-col" data-role="assistant" data-slot="aui_assistant-message-root">
+        <div
+          className="wrap-anywhere min-w-0 text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground"
+          data-slot="aui_assistant-message-content"
+        >
+          <p className="mb-3" id="p0">
+            The retries are not failing on their own: every failed attempt waits longer than the one before, so a few
+            slow upstream calls are enough to push the whole job past its window.
+          </p>
+        </div>
+      </div>
+      <div className="self-end" data-role="user" data-slot="aui_user-message-root" id="question">
+        <div className="rounded-2xl bg-(--ui-bg-quaternary) px-3.5 py-2 text-sm text-foreground">
           Why does the retry policy keep doubling the backoff?
         </div>
       </div>

@@ -1,10 +1,10 @@
 name: hermes-quickquote
 label: Quick Quote
-version: 1.0.0
+version: 1.0.1
 license: MIT
 author: greqone
 homepage: https://github.com/greqone/hermes-quickquote
-requires_hermes: ">=0.23.0"
+requires_hermes: ">=0.23.6"
 description: >
   ChatGPT-style inline quoting for Hermes Desktop. Select any text in an
   assistant reply to reveal a floating Quote popover that inserts the

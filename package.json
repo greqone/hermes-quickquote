@@ -1,8 +1,8 @@
 {
   "name": "hermes-quickquote",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
-  "description": "ChatGPT-style Quick Quote plugin for Hermes Desktop \u2014 select text in assistant replies to quote directly into the composer.",
+  "description": "ChatGPT-style Quick Quote plugin for Hermes Desktop — select text in assistant replies to quote directly into the composer.",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run typecheck && npm run build && npm test",
-    "visual": "npm run build && node scripts/visual/build.mjs && node scripts/visual/visual.mjs"
+    "visual": "npm run build && node scripts/visual/build.mjs && node scripts/visual/visual.mjs",
+    "gallery": "npm run build && node scripts/visual/build.mjs && node scripts/visual/gallery.mjs"
   },
   "devDependencies": {
     "@nanostores/react": "^1.1.0",
